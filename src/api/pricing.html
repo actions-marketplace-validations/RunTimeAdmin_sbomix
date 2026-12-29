@@ -39,7 +39,9 @@
   /* ── Billing toggle ── */
   .toggle-wrap { display: inline-flex; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 4px; gap: 2px; margin-bottom: 52px; }
   .toggle-btn { padding: 7px 22px; border-radius: 7px; border: none; cursor: pointer; font-size: 14px; font-weight: 600; background: none; color: var(--muted); transition: all .15s; }
+  .toggle-btn span { color: var(--accent); font-size: 11px; font-weight: 600; }
   .toggle-btn.active { background: var(--accent); color: #000; }
+  .toggle-btn.active span { color: inherit; }
 
   /* ── Cards ── */
   .cards { display: grid; grid-template-columns: repeat(5, 1fr); gap: 14px; max-width: 1280px; margin: 0 auto; padding: 0 24px 80px; }
@@ -146,8 +148,8 @@
   <h1>Fast SBOM generation and CVE exposure tracking<br>for teams that ship software.</h1>
   <p>Start free. No credit card required. Upgrade when your supply-chain risk demands it.</p>
   <div class="toggle-wrap">
-    <button class="toggle-btn active" id="btn-monthly" onclick="setBilling('monthly')">Monthly</button>
-    <button class="toggle-btn" id="btn-annual" onclick="setBilling('annual')">Annual &nbsp;<span style="color:var(--accent);font-size:11px;font-weight:600">2 months free</span></button>
+    <button class="toggle-btn active" id="btn-monthly">Monthly</button>
+    <button class="toggle-btn" id="btn-annual">Annual &nbsp;<span>2 months free</span></button>
   </div>
 </div>
 
@@ -168,7 +170,6 @@
       <div class="limit-row"><span class="limit-label">Private apps</span><span class="limit-val">1</span></div>
       <div class="limit-row"><span class="limit-label">CLI / local</span><span class="limit-val accent">Unlimited</span></div>
       <div class="limit-row"><span class="limit-label">History</span><span class="limit-val">7 days</span></div>
-      <div class="limit-row"><span class="limit-label">Users</span><span class="limit-val">1</span></div>
     </div>
     <ul class="features">
       <li class="feat-section">Included</li>
@@ -177,6 +178,7 @@
       <li><span class="check">✓</span> CVE lookup via OSV.dev</li>
       <li><span class="check">✓</span> CISA KEV flags</li>
       <li><span class="check">✓</span> GitHub Action (public/OSS)</li>
+      <li><span class="check">✓</span> Fail CI on critical CVEs</li>
       <li><span class="check">✓</span> Hosted dashboard (1 app)</li>
       <li><span class="check-muted">—</span> <span style="color:var(--muted)">SBOM diff</span></li>
       <li><span class="check-muted">—</span> <span style="color:var(--muted)">Vuln alert emails</span></li>
@@ -203,7 +205,6 @@
       <div class="limit-row"><span class="limit-label">Apps / repos</span><span class="limit-val">10</span></div>
       <div class="limit-row"><span class="limit-label">Scans / month</span><span class="limit-val">500</span></div>
       <div class="limit-row"><span class="limit-label">History</span><span class="limit-val">30 days</span></div>
-      <div class="limit-row"><span class="limit-label">Users</span><span class="limit-val">1</span></div>
     </div>
     <ul class="features">
       <li class="feat-section">Everything in Free, plus</li>
@@ -215,7 +216,6 @@
       <li><span class="check">✓</span> Vuln alert emails</li>
       <li><span class="check">✓</span> Server-side repo scanning</li>
       <li><span class="check">✓</span> Email support</li>
-      <li><span class="check-muted">—</span> <span style="color:var(--muted)">PR gate enforcement</span></li>
     </ul>
   </div>
 
@@ -239,15 +239,12 @@
       <div class="limit-row"><span class="limit-label">Apps / repos</span><span class="limit-val">50</span></div>
       <div class="limit-row"><span class="limit-label">Scans / month</span><span class="limit-val">5,000</span></div>
       <div class="limit-row"><span class="limit-label">History</span><span class="limit-val">180 days</span></div>
-      <div class="limit-row"><span class="limit-label">Users</span><span class="limit-val">5</span></div>
     </div>
     <ul class="features">
       <li class="feat-section">Everything in Hosted, plus</li>
-      <li><span class="check">✓</span> PR gate — block merges on new criticals</li>
       <li><span class="check">✓</span> GitHub Action central tracking</li>
       <li><span class="check">✓</span> Dockerfile audit + base image CVEs</li>
-      <li><span class="check">✓</span> Scoped API keys per member</li>
-      <li><span class="check">✓</span> Slack / webhook alerts</li>
+      <li><span class="check">✓</span> Scoped API keys</li>
       <li><span class="check">✓</span> Priority email support</li>
       <li><span class="check-muted">—</span> <span style="color:var(--muted)">AI remediation advice</span></li>
       <li><span class="check-muted">—</span> <span style="color:var(--muted)">Compliance reports</span></li>
@@ -273,7 +270,6 @@
       <div class="limit-row"><span class="limit-label">Apps / repos</span><span class="limit-val">250</span></div>
       <div class="limit-row"><span class="limit-label">Scans / month</span><span class="limit-val">25,000</span></div>
       <div class="limit-row"><span class="limit-label">History</span><span class="limit-val">1 year</span></div>
-      <div class="limit-row"><span class="limit-label">Users</span><span class="limit-val">20</span></div>
     </div>
     <ul class="features">
       <li class="feat-section">Everything in Team, plus</li>
@@ -302,7 +298,6 @@
       <div class="limit-row"><span class="limit-label">Apps / repos</span><span class="limit-val accent">Unlimited</span></div>
       <div class="limit-row"><span class="limit-label">Scans / month</span><span class="limit-val accent">Unlimited</span></div>
       <div class="limit-row"><span class="limit-label">History</span><span class="limit-val accent">Custom</span></div>
-      <div class="limit-row"><span class="limit-label">Users</span><span class="limit-val accent">Unlimited</span></div>
     </div>
     <ul class="features">
       <li class="feat-section">Everything in Business, plus</li>
@@ -342,7 +337,7 @@
 
   <div class="faq-item">
     <button class="faq-q">Is the CLI and GitHub Action always free?<span class="faq-chevron">⌄</span></button>
-    <div class="faq-a">Yes. The CLI and GitHub Action are open source and free for local generation and export. Paid plans add hosted ingestion, central tracking, history, alerts, and team features via the API.</div>
+    <div class="faq-a">Yes. The CLI and GitHub Action are open source and free for local generation and export. Paid plans add hosted ingestion, central tracking, history and alerts through the API.</div>
   </div>
 
   <div class="faq-item">
@@ -351,13 +346,18 @@
   </div>
 
   <div class="faq-item">
-    <button class="faq-q">How does the PR gate work?<span class="faq-chevron">⌄</span></button>
-    <div class="faq-a">Add the SBOMix GitHub Action to your workflow. On each PR it generates an SBOM and diffs it against the base branch. If new critical CVEs are introduced, the check fails and the merge is blocked. You control the threshold (critical-only, or critical + high). Available on Team and above.</div>
+    <button class="faq-q">Can SBOMix block a pull request?<span class="faq-chevron">⌄</span></button>
+    <div class="faq-a">Yes, on every plan, and without an account. Set <code>fail-on-critical: true</code> on the SBOMix GitHub Action and its check fails when any dependency has a known critical vulnerability. Make that check required in branch protection and the merge is blocked. It counts every critical in the scan, including ones already on the base branch.</div>
   </div>
 
   <div class="faq-item">
     <button class="faq-q">What happens if I exceed my plan limits?<span class="faq-chevron">⌄</span></button>
-    <div class="faq-a">You'll get an email heads-up before you hit limits, and a prompt to upgrade in the dashboard. We don't cut off access or delete data without warning. Hard blocks only apply to clear abuse cases.</div>
+    <div class="faq-a">Uploads and hosted scans stop with an upgrade message once you reach your plan's app limit or monthly SBOM limit. The monthly count starts again on the first of each month. Reaching a limit doesn't delete anything.</div>
+  </div>
+
+  <div class="faq-item">
+    <button class="faq-q">How long do you keep my SBOMs?<span class="faq-chevron">⌄</span></button>
+    <div class="faq-a">For the History period on your plan: 7 days on Free, 30 on Hosted, 180 on Team and a year on Business. Older SBOMs are deleted once a day, with two exceptions. Each app's newest SBOM is kept for as long as you have the account, and SBOMs uploaded this calendar month are kept until the month is over. If a trial or a paid plan ends, the Free period applies from then on. Deleted SBOMs can't be restored.</div>
   </div>
 
   <div class="faq-item">
@@ -367,7 +367,7 @@
 
   <div class="faq-item">
     <button class="faq-q">Can I cancel or change plans at any time?<span class="faq-chevron">⌄</span></button>
-    <div class="faq-a">Yes. Monthly plans can be cancelled any time — access continues until the end of the billing period. Annual plans are non-refundable after 30 days but can be upgraded at any time with prorated credit applied.</div>
+    <div class="faq-a">Yes. Switch plans or cancel under Manage billing in the dashboard. An upgrade starts right away and you pay the prorated difference that day. A downgrade, or a move from annual to monthly billing, starts when the current billing period ends. During the free trial a switch keeps the trial running, and the new price applies when it ends. Monthly plans can be cancelled any time, and access continues until the end of the billing period. Annual plans are non-refundable after 30 days but can be upgraded at any time with prorated credit applied.</div>
   </div>
 
   <div class="faq-item">
@@ -386,27 +386,6 @@
   <a href="mailto:hello@sbomix.com">Contact</a>
 </footer>
 
-<script>
-function setBilling(mode) {
-  const annual = mode === 'annual';
-  document.getElementById('btn-monthly').classList.toggle('active', !annual);
-  document.getElementById('btn-annual').classList.toggle('active', annual);
-  document.querySelectorAll('.price-monthly').forEach(el  => el.style.display = annual ? 'none' : '');
-  document.querySelectorAll('.price-annual').forEach(el   => el.style.display = annual ? '' : 'none');
-  document.querySelectorAll('.period-monthly').forEach(el => el.style.display = annual ? 'none' : '');
-  document.querySelectorAll('.period-annual').forEach(el  => el.style.display = annual ? '' : 'none');
-  document.querySelectorAll('.save-monthly').forEach(el   => el.style.display = annual ? 'none' : '');
-  document.querySelectorAll('.save-annual').forEach(el    => el.style.display = annual ? '' : 'none');
-}
-
-document.querySelectorAll('.faq-q').forEach(btn => {
-  btn.addEventListener('click', () => {
-    const item    = btn.closest('.faq-item');
-    const wasOpen = item.classList.contains('open');
-    document.querySelectorAll('.faq-item').forEach(i => i.classList.remove('open'));
-    if (!wasOpen) item.classList.add('open');
-  });
-});
-</script>
+<script src="/js/pricing.js"></script>
 </body>
 </html>

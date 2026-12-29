@@ -2,9 +2,11 @@
 
 const Stripe = require('stripe');
 
-const stripe = Stripe(process.env.STRIPE_SECRET_KEY || '', {
-    apiVersion: '2024-06-20',
-});
+// Built only when a key is set. stripe 22 throws without one, and the API must
+// still start without billing: the billing routes answer 503 and the webhook 500.
+const stripe = process.env.STRIPE_SECRET_KEY
+    ? Stripe(process.env.STRIPE_SECRET_KEY, { apiVersion: '2024-06-20' })
+    : null;
 
 // Price ID → plan name. Set each as an env var in docker-compose.
 // Example: STRIPE_PRICE_TEAM_MONTHLY=price_1Abc...
@@ -21,21 +23,44 @@ function priceIdToPlan(priceId) {
     return map[priceId] || null;
 }
 
-const PLAN_LIMITS = {
-    free:       { apps: 1,        scansPerMonth: 50,       seats: 1,        retentionDays: 7   },
-    trial:      { apps: 10,       scansPerMonth: 500,      seats: 1,        retentionDays: 30  },
-    starter:    { apps: 10,       scansPerMonth: 500,      seats: 1,        retentionDays: 30  },
-    team:       { apps: 50,       scansPerMonth: 5000,     seats: 5,        retentionDays: 180 },
-    business:   { apps: 250,      scansPerMonth: 25000,    seats: 20,       retentionDays: 365 },
-    enterprise: { apps: Infinity, scansPerMonth: Infinity, seats: Infinity, retentionDays: Infinity },
-};
+const ENDED = new Set(['canceled', 'incomplete_expired']);
 
-// Returns the effective plan, collapsing an expired trial to 'free'.
-function resolveEffectivePlan(plan, trialEndsAt) {
-    if (plan === 'trial') {
-        return (trialEndsAt && new Date(trialEndsAt) > new Date()) ? 'trial' : 'free';
+// Ends a subscription now, with no proration: no refund and no extra charge.
+// One that is already gone or ended counts as done, so a retry is safe. Any
+// other failure throws, and the caller must then keep the account.
+async function cancelSubscriptionNow(subId, opts) {
+    try {
+        await stripe.subscriptions.cancel(subId, {}, opts);
+    } catch (err) {
+        if (err.code === 'resource_missing') return;
+        const sub = await stripe.subscriptions.retrieve(subId, {}, opts);
+        if (!ENDED.has(sub.status)) throw err;
     }
-    return plan || 'free';
 }
 
-module.exports = { stripe, priceIdToPlan, PLAN_LIMITS, resolveEffectivePlan };
+// False once a subscription has ended or Stripe no longer has it.
+async function subscriptionIsLive(subId) {
+    try {
+        return !ENDED.has((await stripe.subscriptions.retrieve(subId)).status);
+    } catch (err) {
+        if (err.code === 'resource_missing') return false;
+        throw err;
+    }
+}
+
+// Cancels every subscription Stripe holds for an org. A first checkout makes its
+// own Stripe customer, so two checkouts finished before the webhook stored one
+// leave a subscription the stored id misses; checkout tags each one with org_id.
+// Search can lag about a minute, so the stored id is cancelled on its own too.
+// Runs inside a user's request, hence the short timeout.
+async function cancelOrgSubscriptions(orgId, storedSubId) {
+    const opts = { timeout: 10_000, maxNetworkRetries: 1 };
+    const ids  = new Set(storedSubId ? [storedSubId] : []);
+    const found = await stripe.subscriptions.search({ query: `metadata['org_id']:'${orgId}'`, limit: 100 }, opts);
+    for (const s of found.data) if (!ENDED.has(s.status)) ids.add(s.id);
+    for (const id of ids) await cancelSubscriptionNow(id, opts);
+}
+
+const { PLAN_LIMITS, resolveEffectivePlan } = require('./plans');
+
+module.exports = { stripe, priceIdToPlan, cancelSubscriptionNow, cancelOrgSubscriptions, subscriptionIsLive, ENDED, PLAN_LIMITS, resolveEffectivePlan };

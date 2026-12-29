@@ -39,6 +39,7 @@ function gitErrorDetail(stderr) {
  *   owner/repo@main
  *   https://github.com/owner/repo
  *   https://github.com/owner/repo/tree/v1.2.0
+ *   https://github.com/owner/repo/tree/feature/login   (ref feature/login)
  */
 function parseGitHubTarget(str) {
     const s = str.replace(/\/+$/, '');
@@ -48,37 +49,108 @@ function parseGitHubTarget(str) {
         const parts = new URL(s).pathname.replace(/^\//, '').split('/');
         const owner = parts[0];
         const repo  = parts[1]?.replace(/\.git$/, '');
-        const ref   = (parts[2] === 'tree' || parts[2] === 'blob') ? parts[3] : undefined;
-        if (!owner || !repo) return null;
-        return { owner, repo, ref: ref || undefined };
+        // A branch URL is tree/<branch>, and a branch name can hold slashes. A blob
+        // URL is blob/<ref>/<file path>, so there only the first segment is the ref.
+        const ref = parts[2] === 'tree' ? parts.slice(3).join('/')
+                  : parts[2] === 'blob' ? parts[3] : undefined;
+        if (!validNames(owner, repo)) return null;
+        const target = { owner, repo, ref: ref || undefined };
+        // tree/main/src is a folder on main, tree/feature/login is a branch. Only the
+        // repo's own refs can tell, so the clone looks them up (resolveRef).
+        if (parts[2] === 'tree' && ref.includes('/')) target.refOrFolder = true;
+        return target;
     }
 
     // owner/repo[@ref] shorthand
     const m = s.match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(?:@(.+))?$/);
-    if (m) return { owner: m[1], repo: m[2], ref: m[3] || undefined };
+    if (m && validNames(m[1], m[2])) return { owner: m[1], repo: m[2], ref: m[3] || undefined };
 
     return null;
+}
+
+// A scan job stores the ref apart from the repo, which may be a URL, so appending
+// "@ref" would land in the repo name. A ref given on its own wins.
+function scanTarget(repo, ref) {
+    const target = parseGitHubTarget(repo);
+    if (target && ref) {
+        target.ref = ref;
+        delete target.refOrFolder;
+    }
+    return target;
+}
+
+/**
+ * The branch or tag in a "<ref>/<folder>" path: the longest leading part that the
+ * repo has. The path itself when nothing matches, so git's error names all of it.
+ *
+ * @param {string} lsRemote  output of git ls-remote --heads --tags
+ * @param {string} refPath
+ */
+function resolveRef(lsRemote, refPath) {
+    const refs = new Set(String(lsRemote).split('\n').map((l) => l.split('\t')[1]?.replace(/^refs\/(heads|tags)\//, '')));
+    for (let ref = refPath; ref; ref = ref.slice(0, Math.max(ref.lastIndexOf('/'), 0))) {
+        if (refs.has(ref)) return ref;
+    }
+    return refPath;
+}
+
+const lsRemoteArgs = (remoteUrl) => [...CLONE_HARDENING, 'ls-remote', '--heads', '--tags', '--', remoteUrl];
+const LS_REMOTE_BUFFER = 64 * 1024 * 1024;   // big repos have tens of thousands of refs
+
+// Names GitHub allows: never '.' or '..', and an owner never starts with '-'.
+const NAME_RE = /^[A-Za-z0-9_.-]+$/;
+function validNames(owner, repo) {
+    return NAME_RE.test(owner || '') && NAME_RE.test(repo || '')
+        && owner !== '.' && owner !== '..' && repo !== '.' && repo !== '..'
+        && !owner.startsWith('-');
 }
 
 function isGitHubTarget(str) {
     return parseGitHubTarget(str) !== null;
 }
 
+// We clone repositories we do not control. Check symlinks out as plain files so
+// no reader (lockfiles, MCP configs, prompts, Dockerfiles) can be pointed
+// outside the tree, and refuse the file transport (local paths, file:// submodules).
+const CLONE_HARDENING = ['-c', 'core.symlinks=false', '-c', 'protocol.file.allow=never'];
+
+// A ref reaches git as an argument: it must not look like an option and must be
+// a name git would accept for a branch or tag.
+function assertSafeRef(ref) {
+    if (ref === undefined || ref === null || ref === '') return;   // no ref: default branch
+    if (typeof ref !== 'string' || !ref || ref.length > 250 || ref.startsWith('-')
+        || ref.includes('..') || ref.includes('@{') || /[\x00-\x20\x7f~^:?*\[\\]/.test(ref)) {
+        throw new Error(`Invalid git ref: ${JSON.stringify(String(ref).slice(0, 80))}`);
+    }
+}
+
+function buildCloneArgs(remoteUrl, ref, tmpDir, { noTags = false } = {}) {
+    assertSafeRef(ref);
+    const args = [...CLONE_HARDENING, 'clone', '--depth=1', '--single-branch'];
+    if (noTags) args.push('--no-tags');
+    if (ref) args.push('--branch', ref);
+    args.push('--', remoteUrl, tmpDir);
+    return args;
+}
+
 /**
  * Shallow-clone a GitHub repo to a temp directory.
- * Returns { dir, cleanup } — call cleanup() when done.
+ * Returns { dir, commitSha, ref, cleanup } — call cleanup() when done.
  *
  * @param {{ owner, repo, ref }} target
  * @param {{ token?: string, quiet?: boolean }} opts
  */
 function cloneRepo(target, opts = {}) {
-    const { owner, repo, ref } = target;
+    const { owner, repo } = target;
+    let { ref } = target;
+    assertSafeRef(ref);   // before the temp dir exists
 
     // Token is passed via GIT_CONFIG env vars — never embedded in the URL or
     // command arguments where it could leak in process lists or error messages.
     const remoteUrl = `https://github.com/${owner}/${repo}.git`;
 
-    const spawnEnv = { ...process.env };
+    // Never wait on a credential prompt: a private or missing repo should fail at once.
+    const spawnEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'echo' };
     if (opts.token) {
         const b64 = Buffer.from(`x-access-token:${opts.token}`).toString('base64');
         spawnEnv.GIT_CONFIG_COUNT = '1';
@@ -86,11 +158,17 @@ function cloneRepo(target, opts = {}) {
         spawnEnv.GIT_CONFIG_VALUE_0 = `Authorization: Basic ${b64}`;
     }
 
+    if (target.refOrFolder) {
+        // A failure here is left for the clone to report.
+        const refs = spawnSync('git', lsRemoteArgs(remoteUrl), {
+            stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8', timeout: 30_000, maxBuffer: LS_REMOTE_BUFFER, env: spawnEnv,
+        });
+        ref = resolveRef(refs.stdout || '', ref);
+    }
+
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `sbomix-${repo}-`));
 
-    const args = ['clone', '--depth=1', '--single-branch'];
-    if (ref) args.push('--branch', ref);
-    args.push(remoteUrl, tmpDir);
+    const args = buildCloneArgs(remoteUrl, ref, tmpDir);
 
     if (!opts.quiet) {
         process.stdout.write(`  Cloning ${owner}/${repo}${ref ? `@${ref}` : ''} …\n`);
@@ -115,11 +193,12 @@ function cloneRepo(target, opts = {}) {
         try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
         const stderr = (result.stderr || result.stdout || '').trim();
 
-        if (stderr.includes('not found') || stderr.includes('Repository not found')) {
-            throw new Error(`Repository not found: ${owner}/${repo}`);
-        }
+        // First, since git says "not found" for a missing repo too.
         if (stderr.includes('Remote branch') && stderr.includes('not found')) {
             throw new Error(`Ref '${ref}' not found in ${owner}/${repo}`);
+        }
+        if (stderr.includes('not found') || stderr.includes('Repository not found')) {
+            throw new Error(`Repository not found: ${owner}/${repo}`);
         }
         throw new Error(`git clone of ${owner}/${repo} failed:\n${gitErrorDetail(stderr)}`);
     }
@@ -135,7 +214,7 @@ function cloneRepo(target, opts = {}) {
         try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
     };
 
-    return { dir: tmpDir, commitSha, cleanup };
+    return { dir: tmpDir, commitSha, ref, cleanup };
 }
 
 /**
@@ -147,10 +226,13 @@ function cloneRepo(target, opts = {}) {
  * @param {{ token?: string, signal?: AbortSignal }} opts
  */
 async function cloneRepoAsync(target, opts = {}) {
-    const { owner, repo, ref } = target;
+    const { owner, repo } = target;
+    let { ref } = target;
+    assertSafeRef(ref);   // before the temp dir exists
     const remoteUrl = `https://github.com/${owner}/${repo}.git`;
 
-    const spawnEnv = { ...process.env };
+    // Never wait on a credential prompt: a private or missing repo should fail at once.
+    const spawnEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'echo' };
     if (opts.token) {
         const b64 = Buffer.from(`x-access-token:${opts.token}`).toString('base64');
         spawnEnv.GIT_CONFIG_COUNT   = '1';
@@ -158,10 +240,16 @@ async function cloneRepoAsync(target, opts = {}) {
         spawnEnv.GIT_CONFIG_VALUE_0 = `Authorization: Basic ${b64}`;
     }
 
+    if (target.refOrFolder) {
+        // A failure here is left for the clone to report.
+        const refs = await execFileAsync('git', lsRemoteArgs(remoteUrl), {
+            env: spawnEnv, timeout: 30_000, maxBuffer: LS_REMOTE_BUFFER, signal: opts.signal,
+        }).catch(() => ({ stdout: '' }));
+        ref = resolveRef(refs.stdout, ref);
+    }
+
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `sbomix-${repo}-`));
-    const args   = ['clone', '--depth=1', '--single-branch', '--no-tags'];
-    if (ref) args.push('--branch', ref);
-    args.push(remoteUrl, tmpDir);
+    const args   = buildCloneArgs(remoteUrl, ref, tmpDir, { noTags: true });
 
     try {
         await execFileAsync('git', args, { env: spawnEnv, timeout: 90_000, signal: opts.signal });
@@ -172,11 +260,12 @@ async function cloneRepoAsync(target, opts = {}) {
         }
         if (err.code === 'ENOENT') throw new Error(GIT_MISSING_MSG);
         const msg = (err.stderr || err.stdout || err.message || '').trim();
-        if (msg.includes('not found') || msg.includes('Repository not found')) {
-            throw new Error(`Repository not found: ${owner}/${repo}`);
-        }
+        // First, since git says "not found" for a missing repo too.
         if (msg.includes('Remote branch') && msg.includes('not found')) {
             throw new Error(`Ref '${ref}' not found in ${owner}/${repo}`);
+        }
+        if (msg.includes('not found') || msg.includes('Repository not found')) {
+            throw new Error(`Repository not found: ${owner}/${repo}`);
         }
         if (err.killed || err.signal === 'SIGTERM') {
             throw new Error('Scan timed out — repository may be too large. Use the CLI for large repos.');
@@ -194,7 +283,7 @@ async function cloneRepoAsync(target, opts = {}) {
         try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
     };
 
-    return { dir: tmpDir, commitSha, cleanup };
+    return { dir: tmpDir, commitSha, ref, cleanup };
 }
 
-module.exports = { parseGitHubTarget, isGitHubTarget, cloneRepo, cloneRepoAsync };
+module.exports = { parseGitHubTarget, scanTarget, resolveRef, isGitHubTarget, cloneRepo, cloneRepoAsync, buildCloneArgs, assertSafeRef };

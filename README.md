@@ -3,7 +3,7 @@
 
   <h1>SBOMix</h1>
 
-  <p><strong>Generate CycloneDX, SPDX, and AI-BOM from any project in one command.</strong></p>
+  <p><strong>CycloneDX and SPDX straight from your lockfiles, plus a list of the MCP servers your AI agents can call.</strong></p>
 
   [![npm](https://img.shields.io/npm/v/sbomix?color=00c851&logo=npm&logoColor=white)](https://www.npmjs.com/package/sbomix)
   [![CI](https://github.com/RunTimeAdmin/sbomix/actions/workflows/ci.yml/badge.svg)](https://github.com/RunTimeAdmin/sbomix/actions/workflows/ci.yml)
@@ -13,25 +13,61 @@
   [![SPDX 2.3](https://img.shields.io/badge/SPDX-2.3-blue)](https://spdx.dev)
 </div>
 
-```bash
-# Scan the project you're in — needs only Node, works anywhere:
-npx sbomix .
+sbomix reads the dependency graph your package manager already resolved instead of walking the filesystem. On
+`nestjs/nest` it wrote CycloneDX 1.6 and SPDX 2.3 in 463 ms, without the online vulnerability and license lookups. Syft
+took 27.7 s and Trivy 86.6 s on the same checkout, both in Docker, which slows them down
+([benchmark notes](#benchmark-results)).
 
-# …or any public GitHub repo without cloning it first (needs git installed):
-npx sbomix npm/cli
+Unlike Syft and Trivy, the same run reads your agent configs (`.cursor/mcp.json`, `.vscode/mcp.json`,
+`claude_desktop_config.json`, `.claude/settings.json` and others) and lists every MCP server with what it can reach.
+Given this `.cursor/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "filesystem": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/"] },
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github@2025.4.8"],
+      "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}" }
+    }
+  }
+}
 ```
 
-> **Lockfile-first, by design.** Point sbomix at a library that ships no lockfile (e.g. `npx sbomix expressjs/express`) and it says `No supported lock files found` rather than guess at an incomplete dependency tree. Accurate SBOMs come from lockfiles — that's the whole thesis, not a bug.
+`npx sbomix . --ai-bom` prints this (trimmed):
 
-Produces **CycloneDX 1.6**, **SPDX 2.3**, and **AI-BOM** in under 500ms. No Docker. No agents. No config files.
+```
+    • filesystem  ·  stdio  ·  no auth  ·  ⚠ broad-filesystem, unpinned-source
+        from .cursor/mcp.json
+    • github  ·  stdio  ·  auth required
+        from .cursor/mcp.json
 
-**Install nothing** — `npx` always runs the latest. Prefer a persistent CLI? `npm install -g sbomix` (needs Node 18+).
+  Least Agency Score: 65/100  (higher = tighter agent authority)
+  AI supply-chain threats: 2  (0 critical, 1 high)
+    [HIGH] AI-009 Excessive agency (broad tool authority)  ·  mcp:filesystem
+    [MEDIUM] AI-010 Unpinned MCP server source  ·  mcp:filesystem
+```
+
+Both servers also land in `bom.cyclonedx.json` as components (`mcp:filesystem` at version `unpinned`), so the SBOM
+you already hand to auditors records them. The full AI-BOM goes to `aibom.json`.
+
+The rest is what you expect from an SBOM tool, with no config file: lockfiles for npm, pnpm, Yarn, Python, Rust, Go,
+Java, .NET, Ruby, PHP, Swift and Dart, OSV vulnerability lookup, license policy checks, `sbomix diff` between two
+releases, a Dockerfile audit and a GitHub Action (`RunTimeAdmin/sbomix@v2`).
+
+```bash
+npx sbomix .          # the project you're in (needs Node 22.12+)
+npx sbomix npm/cli    # any public GitHub repo, no clone needed (needs git)
+```
+
+> **Commit your lock file.** sbomix reads it to get the exact versions you ship. In a repo without one (e.g. `npx sbomix expressjs/express`) the scan stops with `No supported lock files found`.
 
 <div align="center">
   <img src="https://raw.githubusercontent.com/RunTimeAdmin/sbomix/main/assets/sbomix-demo.gif" alt="sbomix: from npm install to CycloneDX, SPDX, and AI-BOM in seconds" width="900" />
 </div>
 
-> **☁️ Prefer it hosted?** Skip the Postgres setup. [**sbomix.com**](https://sbomix.com) is the managed platform: a web dashboard, CVE blast-radius search across every repo, AI-BOM, and SBOM history. Free plan, paid from $19/mo with a 14-day trial. [**Get started free →**](https://api.sbomix.com/register)
+> **☁️ Prefer it hosted?** Skip the Postgres setup. [**sbomix.com**](https://sbomix.com) is the managed platform: a web dashboard, CVE blast-radius search across every repo, AI-BOM, and SBOM history. Free plan, paid from $49/mo with a 14-day trial. [**Get started free →**](https://api.sbomix.com/register)
 
 ---
 
@@ -121,7 +157,7 @@ flowchart LR
     output -->|ingest| platform
 ```
 
-Lock files are the resolved dependency graph: authoritative, deterministic, and exact. SBOMix reads them directly instead of walking the filesystem, which is why it returns in milliseconds where filesystem scanners take tens of seconds (60–187× in the benchmarks below, which run Syft and Trivy via Docker).
+Lock files are the resolved dependency graph: authoritative, deterministic, and exact. SBOMix reads them directly instead of walking the filesystem, which is why it returns in milliseconds where filesystem scanners take tens of seconds (44 to 187 times as long in the benchmarks below, which run Syft and Trivy in Docker).
 
 ---
 
@@ -129,21 +165,20 @@ Lock files are the resolved dependency graph: authoritative, deterministic, and 
 
 | | SBOMix | Syft | Trivy |
 |---|---|---|---|
-| **Speed** | **268–463ms** | 9–28s | 10–87s |
-| **Approach** | Lock-file parsing | Filesystem scan | Filesystem + image scan |
-| **Transitives** | Full graph | Partial | Partial |
-| **Dep graph** | ✅ | ✅ | ❌ |
-| **Zero config** | ✅ | ❌ | ❌ |
-| **GitHub URL** | ✅ | ❌ | ❌ |
+| **Speed** ([benchmark](#benchmark-results)) | **268 to 463 ms** | 12 to 28 s | 15 to 87 s |
+| **Reads** | Lock files | Lock files, installed packages, images | Lock files, installed packages, images |
+| **GitHub URL** | ✅ | ❌ | ✅ |
 | **SBOM diff** | ✅ | ❌ | ❌ |
-| **License policy** | ✅ | ❌ | ❌ |
-| **VEX support** | ✅ | ❌ | ❌ |
+| **License policy** | ✅ | ❌ | ✅ |
+| **VEX support** | ✅ (API) | ❌ | ✅ |
 | **Central repo** | ✅ | ❌ | ❌ |
 | **CISA KEV flag** | ✅ | ❌ | ❌ |
 | **AI remediation** | ✅ | ❌ | ❌ |
-| **Dockerfile audit** | ✅ | ❌ | ❌ |
-| **Base image CVEs** | ✅ (no Docker) | ❌ | ✅ (requires Docker) |
-| **AI-BOM** | ✅ | ❌ | ❌ |
+| **Dockerfile audit** | ✅ | ❌ | ✅ |
+| **Base image CVEs** | ✅ Docker Official Images, found in your Dockerfile | ❌ | ✅ Any image you name |
+| **AI-BOM** | ✅ Models, AI APIs, frameworks, MCP servers | Model files only | ❌ |
+
+Checked against the documentation and source of Syft 1.58.0 and Trivy 0.77.0 in December 2026. The table covers what each tool does on its own. Anchore, who make Syft, have separate tools for CVEs, VEX and KEV ([Grype](https://github.com/anchore/grype)) and license policy ([Grant](https://github.com/anchore/grant)).
 
 ### Benchmark Results
 
@@ -152,19 +187,23 @@ Lock files are the resolved dependency graph: authoritative, deterministic, and 
 | `nestjs/nest` | npm | **463ms** | 27 731ms | 86 550ms |
 | `BurntSushi/ripgrep` | Rust | **268ms** | 11 823ms | 15 425ms |
 
-`psf/requests` was dropped from this table: `requests` doesn't commit a lock file for its own runtime dependencies, so the only `requirements.txt` SBOMix finds is `docs/requirements.txt` (a single Sphinx pin for the documentation build). The 251ms figure was real, but it wasn't measuring what the table implied. A verified Python entry with a genuine multi-dependency lock file will be added back once one is found — many popular Python libraries don't commit lock files by convention, since that's a decision left to the consuming application.
-
-Syft and Trivy run via Docker in this benchmark, adding ~3–5s of startup overhead. Native installs would be somewhat faster, but still an order of magnitude slower on lock-file repos. Reproduce with `npm run bench`.
+The times are for writing the SBOM only: SBOMix ran with `--no-vulns --no-licenses`, and Trivy's CycloneDX output leaves vulnerabilities out by default. Syft and Trivy ran in Docker with the repo mounted from the host, so expect native installs to be faster than this. Measured in June 2026. Reproduce with `npm run bench`.
 
 ---
 
 ## Features
 
 ### SBOM Generation
-Produces fully-spec-compliant CycloneDX 1.6 and SPDX 2.3 with all CISA 2025 minimum elements: component name, version, supplier, purl, cryptographic hashes, license identifiers, dependency relationships, author, timestamp, and tool metadata.
+Produces CycloneDX 1.6 and SPDX 2.3 files that validate against the official schemas, with all CISA 2025 minimum elements: component name, version, supplier, purl, cryptographic hashes, license identifiers, dependency relationships, author, timestamp, and tool metadata.
+
+The CycloneDX file also says whether its package list is complete (`compositions`). It is `incomplete` when a package has version `unknown`, when a lock file was skipped, and for `requirements.txt` and `pom.xml`, which name only direct dependencies.
+
+From a `package-lock.json`, the project's own packages (npm workspaces and linked folders) are listed too, with their links to each other. They have the property `sbomix:localPath`, which gives their folder. They aren't checked for vulnerabilities, because a public package with the same name can be something else.
 
 ### Vulnerability Enrichment
-Every component is checked against the [OSV database](https://osv.dev) in a single batch call. Severity, CVSS score, and fix version are included in the SBOM output.
+npm, PyPI, crates.io, Go, Maven, NuGet, RubyGems, Packagist, pub.dev and Swift packages are checked against the [OSV database](https://osv.dev). Severity, CVSS score, and fix version are included in the SBOM output. A package without an exact version (a range, a branch, a git URL) can't be checked; the scan prints how many it listed and sets `vulnDataIncomplete` in the `--json` summary. A lock file the scan skips sets it too. Unpinned lines in `requirements.txt`, Maven versions set by a parent POM and Swift packages pinned to a branch are listed with version `unknown`. If part of a `go.mod`, `requirements.txt`, `pom.xml`, `gradle.lockfile` or `Gemfile.lock` can't be read (a merge conflict, or a `-r other.txt` line), the SBOM has one package named `unknown` for it. JSON, TOML and pub lock files with a merge conflict in them are skipped whole.
+
+Folders inside the project (`-e .`, `./lib`, a `path` dependency in Pipenv or pub) are taken for your own code and left out. If you keep a changed copy of a package in one, it isn't checked. A Go module replaced by a folder is listed with version `unknown`, unless its path says it belongs to the same repository, or it is required as `v0.0.0`. pnpm's local `file:` packages are listed, with version `unknown` in a pnpm 9 lock file.
 
 ### License Compliance
 ```bash
@@ -183,7 +222,7 @@ Mark vulnerabilities as `not_affected`, `fixed`, `affected`, or `under_investiga
 
 ### AI-BOM
 
-No standard SBOM tool inventories your AI/ML stack. SBOMix does. When AI or ML components are detected (model files, HuggingFace packages, PyTorch, TensorFlow, LangChain, Transformers, MCP server configs), SBOMix generates a third output alongside the SBOM:
+When AI or ML components are detected (model files, HuggingFace packages, PyTorch, TensorFlow, LangChain, Transformers, MCP server configs), SBOMix generates a third output alongside the SBOM:
 
 ```
 aibom.json
@@ -239,7 +278,7 @@ The AI-BOM captures everything an auditor or regulator needs to assess AI supply
 
 **Threat catalogue**
 
-SBOMix assesses 12 AI-specific supply-chain threats that no standard SBOM scanner catches:
+SBOMix checks for 12 AI supply-chain threats:
 
 | ID | Severity | Threat |
 |----|----------|--------|
@@ -300,7 +339,7 @@ Add `--aibom-format yaml` to write `aibom.yaml` instead of JSON. When no AI/ML c
 sbomix ai-bom .          # or: sbomix . --ai-bom
 ```
 
-This prints your AI supply chain as first-class components — models & external API providers, frameworks & runtimes, datasets, and (the part no other SBOM tool surfaces) the **MCP servers and system-prompt files an agent can reach**, each with its authority scope:
+This prints your AI supply chain as first-class components: models & external API providers, frameworks & runtimes, datasets, and the **MCP servers and system-prompt files an agent can reach**, each with its authority scope:
 
 ```
   MCP SERVERS / AGENT TOOLS (3)  —  what your agent can call
@@ -374,10 +413,10 @@ How it works:
 4. Pull the in-toto statement blob containing the SPDX 2.3 package list
 5. Batch-query OSV for CVEs across all OS packages
 
-Base image components appear in the CycloneDX output as `type: container` with `pkg:docker/library/node@20-alpine` PURLs. If no SBOM attestation is available (private or older images), the lookup returns `no CVE data` gracefully without failing the pipeline.
+Base image components appear in the CycloneDX output as `type: container` with `pkg:docker/library/node@20-alpine` PURLs, or `pkg:docker/library/node@sha256:...` when the `FROM` line has a digest. If no SBOM attestation is available (private or older images), the lookup returns `no CVE data` and the scan carries on. The lookup covers the base image, not the layers your Dockerfile adds. To check a finished image, use an image scanner such as Trivy.
 
 ### Quality Score
-Every SBOM gets a completeness score (0–100) measuring alignment with CISA 2025 minimum elements: purl coverage, hash coverage, license coverage, and lock-file fidelity.
+Every SBOM gets a completeness score (0–100) measuring alignment with CISA 2025 minimum elements: purl coverage, hash coverage, license coverage, and lock-file fidelity. `requirements.txt` and `pom.xml` aren't lock files, so they get no points for the last one. A `pom.xml` does when `--resolve-maven` gets the whole dependency tree.
 
 ### Agent Trust Report (`--profile crypto-agent`)
 ```bash
@@ -388,12 +427,12 @@ Adds two artifacts alongside the normal scan output: `agent-trust-report.json` a
 The report covers:
 - **MCP tool surface** — every detected MCP server, its transport, auth, version-pinning, and authority scope (shell access, filesystem breadth), reusing the same detection and Least Agency Score behind the AI-BOM's agentic threats (AI-009 through AI-012).
 - **Signing surface** — dependencies that hold or use private keys (EVM, Solana, Bitcoin, Cosmos, Polkadot, hardware wallets, cloud KMS clients), plus `.env` variable *names* that look like key material. Values are never read — the scanner only ever regex-matches variable names.
-- **Known-bad / typosquat check** — exact-match against a versioned list (ships empty; this is a curation task, not something SBOMix invents) plus a naming-proximity check against well-known signing library names.
+- **Typosquat check**: flags a dependency whose name is one or two letters away from a well-known signing library.
 - **Compliance mapping** — EU AI Act Art. 11/Annex IV and OWASP Agentic AI Top 10 (ASI04) references, framed as documentation alignment, not certification.
 
 Every report carries a canonical SHA-256 (`integrity.manifestSha256`) computed after stripping volatile fields (timestamps, report ID, CycloneDX serial number), so the same commit produces the same hash across runs — a tamper-evidence baseline, not a signature. This is presence detection and static inventory, not a code audit, a security rating, or a legal opinion.
 
-**Also available without the CLI**, once an app has an SBOM on [sbomix.com](https://sbomix.com): the dashboard's app detail screen has an "Agent Trust Report ▾" button (JSON or HTML), and the same data is a REST call away at `GET /api/v1/apps/:name/agent-trust-report?format=json|html`. The hosted report is built from the app's already-stored SBOM, so it has one gap the CLI doesn't: no filesystem access means `.env` scanning is skipped, and the report says so explicitly (`envScanPerformed: false`) rather than reporting a clean scan it never ran. Run the CLI locally for full signing-surface coverage. In CI, set `profile: crypto-agent` on the Action (see below) to generate the report and get MCP/signing-surface counts in the PR comment.
+**Also available without the CLI**, once an app has an SBOM on [sbomix.com](https://sbomix.com): the dashboard's app detail screen has an "Agent Trust Report ▾" button (JSON or HTML), and the same data is a REST call away at `GET /api/v1/apps/:name/agent-trust-report?format=json|html`. The hosted report is built from the app's stored SBOM. The `.env` variable names are only checked when you run the CLI, so the hosted report has `envScanPerformed: false`. In CI, set `profile: crypto-agent` on the Action (see below) to generate the report and get MCP/signing-surface counts in the PR comment.
 
 ### CRA readiness (`sbomix cra-check` / `--cra`)
 ```bash
@@ -430,7 +469,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: SBOMix
-        uses: RunTimeAdmin/sbomix@v1
+        uses: RunTimeAdmin/sbomix@v2
         with:
           format: both
           fail-on-critical: true
@@ -450,13 +489,15 @@ On every pull request, SBOMix will:
 | `format` | `both` | `both` · `cyclonedx` · `spdx` |
 | `output-dir` | `sbom` | Directory to write SBOM files |
 | `fail-on-critical` | `true` | Exit 1 if critical vulnerabilities found |
+| `fail-on-incomplete` | `false` | Exit 1 if some packages could not be checked for vulnerabilities. By default the Action only warns, so an OSV outage doesn't block your builds |
 | `upload-artifact` | `true` | Upload SBOMs as GitHub Actions artifacts |
 | `skip-vulns` | `false` | Skip OSV enrichment (faster, offline-safe) |
 | `api-url` | `""` | SBOMix central API endpoint |
 | `api-key` | `""` | SBOMix API key (`secrets.SBOMIX_API_KEY`) |
 | `directory` | `.` | Directory to scan |
 | `aibom-format` | `json` | AI-BOM output format: `json` or `yaml` |
-| `profile` | `""` | `crypto-agent` — adds an Agent Trust Report (MCP tool surface, signing surface, known-bad match); PR comment shows a flag summary |
+| `profile` | `""` | `crypto-agent` adds an Agent Trust Report (MCP tool surface, signing surface, typosquat check); PR comment shows a flag summary |
+| `resolve-maven` | `false` | Run `mvn dependency:tree` for the full Maven graph. If one module needs another, run `mvn install` in a step before this one. Runs Maven inside the checkout: leave off when scanning untrusted code, such as fork PRs |
 
 ### Action Outputs
 
@@ -466,7 +507,7 @@ On every pull request, SBOMix will:
 | `spdx-path` | Path to generated SPDX 2.3 BOM |
 | `component-count` | Total components enumerated |
 | `vulnerability-count` | Total known vulnerabilities |
-| `critical-count` | Critical severity vulnerabilities (CVSS ≥ 9.0) |
+| `critical-count` | Critical severity vulnerabilities (CVSS ≥ 9.0, rated critical by the advisory, or known malware) |
 | `quality-score` | SBOM completeness score 0–100 |
 | `agent-trust-report-json-path` | Path to the Agent Trust Report JSON manifest (only with `profile: crypto-agent`) |
 | `agent-trust-report-html-path` | Path to the Agent Trust Report HTML (only with `profile: crypto-agent`) |
@@ -478,7 +519,7 @@ On every pull request, SBOMix will:
 
 ```yaml
       - name: SBOMix
-        uses: RunTimeAdmin/sbomix@v1
+        uses: RunTimeAdmin/sbomix@v2
         with:
           format: both
           fail-on-critical: true
@@ -496,22 +537,24 @@ When `api-url` and `api-key` are set, SBOMs are automatically pushed to your SBO
 | Ecosystem | Lock File | Transitives | Notes |
 |-----------|-----------|-------------|-------|
 | **npm** | `package-lock.json` v1/v2/v3 | ✅ Full graph | Hoisting-aware resolver |
-| **npm** | `pnpm-lock.yaml` v6/v9 | ✅ Full graph | Peer suffix handling |
+| **npm** | `pnpm-lock.yaml` v5/v6/v9 | ✅ Full graph | Peer suffix handling |
 | **npm** | `yarn.lock` v1 | ✅ Full graph | |
 | **Python** | `poetry.lock` | ✅ Full graph | |
-| **Python** | `Pipfile.lock` | ✅ Full graph | |
-| **Python** | `requirements.txt` | ⚠️ Direct only | Warns on missing transitives |
+| **Python** | `Pipfile.lock` | ✅ All packages, no graph | |
+| **Python** | `requirements.txt` | ⚠️ Direct only | Warns on missing transitives. Versions need `==` |
 | **Rust** | `Cargo.lock` | ✅ Full graph | SHA-256 checksums |
-| **Go** | `go.mod` + `go.sum` | ✅ Full graph | Direct/indirect detection |
-| **Java** | `pom.xml` | ✅ + `mvn` transitives | Resolves `${property}` vars |
-| **Java** | `gradle.lockfile` | ✅ Full graph | Requires `--write-locks` |
-| **.NET** | `packages.lock.json` | ✅ Full graph | SHA-512 hashes |
-| **Ruby** | `Gemfile.lock` | ✅ Full graph | SHA-1 checksums via Bundler |
+| **Go** | `go.mod` + `go.sum` | ✅ All modules, no graph | Follows `replace`. Before Go 1.17, indirect modules come from `go.sum` |
+| **Java** | `pom.xml` | ✅ declared deps; `mvn` transitives with `--resolve-maven` | Resolves `${property}` vars. Includes build profiles: what the default build doesn't have gets scope `optional` |
+| **Java** | `gradle.lockfile` | ✅ All packages, no graph | Requires `--write-locks` |
+| **.NET** | `packages.lock.json` | ✅ Full graph | SHA-512 hashes. Requires `RestorePackagesWithLockFile=true` |
+| **Ruby** | `Gemfile.lock` | ✅ Full graph | |
 | **PHP** | `composer.lock` | ✅ Full graph | Licenses from package metadata |
-| **Swift** | `Package.resolved` | ⚠️ Direct only | Git SHA hashes |
-| **Dart/Flutter** | `pubspec.lock` | ⚠️ Direct only | SHA-256 hashes |
+| **Swift** | `Package.resolved` | ✅ All packages, no graph | Git SHA hashes |
+| **Dart/Flutter** | `pubspec.lock` | ✅ All packages, no graph | SHA-256 hashes |
 
-Monorepos are supported. SBOMix recurses up to 4 directories deep and deduplicates lock files per directory.
+**Maven:** `--resolve-maven` (Action: `resolve-maven: true`) runs `mvn dependency:tree` to get the transitive packages. That runs Maven inside the scanned project, so only use it on code you trust. It needs `mvn` on the PATH, and `mvn install` first if one module needs another. When Maven can't list a `pom.xml`, the SBOM has its declared dependencies and is marked incomplete.
+
+Monorepos are supported. SBOMix recurses up to 4 directories deep and deduplicates lock files per directory. A package that several modules use is listed and counted once. If one module ships it and another only tests with it, it counts as shipped.
 
 ---
 
@@ -533,10 +576,12 @@ Scan options:
   --format <fmt>        both | cyclonedx | spdx  (default: both)
   --profile <name>      crypto-agent — adds an Agent Trust Report (MCP + signing surface)
   --license-check       Flag forbidden/restricted licenses; exit 1 if any found
+  --prompt-snippets     Copy the first 400 chars of each prompt file into the AI-BOM (off by default)
   --explain             AI remediation advice via Claude by default (requires EXPLAIN_API_KEY)
   --no-vulns            Skip OSV vulnerability enrichment
   --no-licenses         Skip deps.dev license enrichment
   --no-docker           Skip Dockerfile audit and base image CVE lookup
+  --resolve-maven       Run mvn dependency:tree for the full Maven graph (trusted code only)
   --no-recursive        Do not recurse into subdirectories
   --json                Print summary as JSON (machine-readable, for CI)
 
@@ -548,8 +593,8 @@ Diff options:
 
 | Code | Meaning |
 |------|---------|
-| `0` | Success |
-| `1` | Critical vulnerabilities found, or forbidden license detected (`--license-check`) |
+| `0` | Success. A scan with `--json` also exits 0 when it finds critical vulnerabilities or forbidden licenses: check `critical` and `licenseCompliance` in the summary |
+| `1` | Critical vulnerabilities found, or forbidden license detected (`--license-check`). For `sbomix diff`: new vulnerabilities |
 | `2` | Fatal error: no lock files, clone failed, or unrecoverable parse error |
 
 ---
@@ -655,6 +700,8 @@ docker compose up -d
 
 API available at `http://localhost:3080`.
 
+The API keeps every SBOM you upload. To delete SBOMs older than each org's plan `retentionDays` once a day, as sbomix.com does, set `SBOM_RETENTION_ENABLED=true` in `.env`. Each app's newest SBOM and SBOMs from the current month are always kept. Orgs created through the admin API are on the expired-trial plan, which keeps 7 days.
+
 ### Key Endpoints
 
 | Method | Path | Description |
@@ -665,10 +712,10 @@ API available at `http://localhost:3080`.
 | `GET` | `/api/v1/search?cve=CVE-...` | Which apps are exposed to this CVE? |
 | `GET` | `/api/v1/report` | Org-wide risk report |
 | `POST` | `/api/v1/apps/:name/explain` | AI vulnerability summary + remediation plan |
-| `POST` | `/api/v1/vex` | Add a VEX statement |
+| `POST` | `/api/v1/vex` | Add a VEX statement (`org:admin` key or dashboard) |
 | `GET` | `/api/v1/vex` | List VEX statements |
 | `POST` | `/api/v1/keys` | Issue a scoped API key |
-| `GET` | `/api/v1/apps/:name/agent-trust-report?format=json\|html` | Agent Trust Report for the app's latest SBOM — built server-side from stored data (no filesystem access, so `.env` scanning is skipped and marked as such, not silently reported clean) |
+| `GET` | `/api/v1/apps/:name/agent-trust-report?format=json\|html` | Agent Trust Report for the app's latest SBOM. `.env` variable names are only checked by the CLI |
 
 See [`src/api/schema.sql`](src/api/schema.sql) for the full database schema.
 
@@ -705,7 +752,7 @@ sbomix/
 │   ├── basevuln.js         Base image CVE lookup via Docker SBOM attestations (OCI + OSV)
 │   ├── parsers/
 │   │   ├── npm.js          package-lock.json v1/v2/v3, yarn.lock
-│   │   ├── pnpm.js         pnpm-lock.yaml v6/v9
+│   │   ├── pnpm.js         pnpm-lock.yaml v5/v6/v9
 │   │   ├── python.js       poetry.lock, Pipfile.lock, requirements.txt
 │   │   ├── cargo.js        Cargo.lock
 │   │   ├── golang.js       go.mod + go.sum
@@ -759,22 +806,6 @@ sbomix/
 | [OpenVEX / CycloneDX VEX](https://www.cisa.gov/sites/default/files/2023-04/minimum-requirements-for-vex_508c.pdf) | — | ✅ Via API |
 | [EU Cyber Resilience Act](https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX%3A52022PC0454) | 2026 | ✅ CycloneDX 1.6 attestation, NTIA minimum elements |
 | [EU AI Act](https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX%3A32024R1689) | Art. 11 / Annex IV | ✅ AI-BOM with provenance, capabilities, risk classification |
-
----
-
-## Known Limitations
-
-SBOMix is a **lock-file-first** SBOM generator. This makes it fast and deterministic, but it does not replace container or filesystem scanners for all use cases.
-
-| Area | Detail |
-|------|--------|
-| **Container/image scanning** | Dockerfile static audit + base image CVE lookup via SBOM attestation (no Docker required). Does not walk running container layers or produce a full container SBOM. Use Trivy for full container image analysis. |
-| **Compiled binaries** | SBOMs are generated from lock files, not compiled output or vendored binaries. |
-| **No lock file → no SBOM** | `requirements.txt` produces direct-only output with a warning. Projects without any committed lock file are not supported. |
-| **Java (Maven)** | Transitive resolution requires `mvn` to be installed locally. Without it, direct deps only. |
-| **Swift / Dart** | Flat resolved set only. No dependency graph available in the lock file format. |
-| **Gradle** | Requires `--write-locks` to produce `gradle.lockfile`. |
-| **.NET** | Requires `RestorePackagesWithLockFile=true` and a committed `packages.lock.json`. |
 
 ---
 

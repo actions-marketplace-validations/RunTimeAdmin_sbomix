@@ -27,6 +27,10 @@ inputs:
     description: 'Exit with code 1 if critical vulnerabilities are found'
     required: false
     default: 'true'
+  fail-on-incomplete:
+    description: 'Exit with code 1 if some packages could not be checked for vulnerabilities, for example because the OSV service was down. By default this is only a warning'
+    required: false
+    default: 'false'
   upload-artifact:
     description: 'Upload SBOMs as GitHub Actions artifacts (90-day retention)'
     required: false
@@ -43,6 +47,10 @@ inputs:
     description: 'CRA readiness — set to "true" to add an EU Cyber Resilience Act evidence & gap report (cra-report.json)'
     required: false
     default: ''
+  resolve-maven:
+    description: 'Set to "true" to run mvn dependency:tree for the full Maven graph. This runs Maven inside the checked-out project, so leave it off in workflows that scan untrusted code, such as pull requests from forks'
+    required: false
+    default: 'false'
   api-url:
     description: 'SBOMix central API endpoint — push SBOMs for org-wide tracking'
     required: false
@@ -91,13 +99,13 @@ runs:
   using: 'composite'
   steps:
     - name: Setup Node.js
-      uses: actions/setup-node@v4
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
-        node-version: '20'
+        node-version: '26'
 
     - name: Install SBOMix dependencies
       shell: bash
-      run: npm install --prefix "$GITHUB_ACTION_PATH" --omit=dev --no-audit --no-fund
+      run: npm ci --prefix "$GITHUB_ACTION_PATH" --omit=dev --no-audit --no-fund
 
     - name: Generate SBOM
       id: run
@@ -110,28 +118,31 @@ runs:
         SKIP_VULNS: ${{ inputs.skip-vulns }}
         SCAN_PROFILE: ${{ inputs.profile }}
         SCAN_CRA: ${{ inputs.cra }}
+        SCAN_RESOLVE_MAVEN: ${{ inputs.resolve-maven }}
       run: |
         set -e
 
-        SBOMIX="node $GITHUB_ACTION_PATH/bin/sbomix.js"
-        ARGS="$SCAN_DIR --format $SCAN_FORMAT --aibom-format $SCAN_AIBOM_FORMAT --out $SCAN_OUT"
-        [ "$SKIP_VULNS" = "true" ] && ARGS="$ARGS --no-vulns"
-        [ -n "$SCAN_PROFILE" ] && ARGS="$ARGS --profile $SCAN_PROFILE"
-        [ "$SCAN_CRA" = "true" ] && ARGS="$ARGS --cra"
+        # Inputs reach the script only through env and quoted array elements, so
+        # a value with spaces or shell syntax stays one argument.
+        ARGS=("$SCAN_DIR" --format "$SCAN_FORMAT" --aibom-format "$SCAN_AIBOM_FORMAT" --out "$SCAN_OUT")
+        [ "$SKIP_VULNS" = "true" ] && ARGS+=(--no-vulns)
+        [ -n "$SCAN_PROFILE" ] && ARGS+=(--profile "$SCAN_PROFILE")
+        [ "$SCAN_CRA" = "true" ] && ARGS+=(--cra)
+        [ "$SCAN_RESOLVE_MAVEN" = "true" ] && ARGS+=(--resolve-maven)
 
-        $SBOMIX $ARGS --json > /tmp/sbomix-summary.json
+        node "$GITHUB_ACTION_PATH/bin/sbomix.js" "${ARGS[@]}" --json > "$RUNNER_TEMP/sbomix-summary.json"
 
-        echo "component-count=$(jq -r '.totalComponents'    /tmp/sbomix-summary.json)" >> "$GITHUB_OUTPUT"
-        echo "vulnerability-count=$(jq -r '.vulnerabilities' /tmp/sbomix-summary.json)" >> "$GITHUB_OUTPUT"
-        echo "critical-count=$(jq -r '.critical'            /tmp/sbomix-summary.json)" >> "$GITHUB_OUTPUT"
-        echo "quality-score=$(jq -r '.qualityScore // 0'    /tmp/sbomix-summary.json)" >> "$GITHUB_OUTPUT"
-        echo "ai-model-count=$(jq -r '.aiModels // 0'       /tmp/sbomix-summary.json)" >> "$GITHUB_OUTPUT"
-        echo "ai-threat-count=$(jq -r '.aiThreats // 0'     /tmp/sbomix-summary.json)" >> "$GITHUB_OUTPUT"
+        echo "component-count=$(jq -r '.totalComponents'    "$RUNNER_TEMP/sbomix-summary.json")" >> "$GITHUB_OUTPUT"
+        echo "vulnerability-count=$(jq -r '.vulnerabilities' "$RUNNER_TEMP/sbomix-summary.json")" >> "$GITHUB_OUTPUT"
+        echo "critical-count=$(jq -r '.critical'            "$RUNNER_TEMP/sbomix-summary.json")" >> "$GITHUB_OUTPUT"
+        echo "quality-score=$(jq -r '.qualityScore // 0'    "$RUNNER_TEMP/sbomix-summary.json")" >> "$GITHUB_OUTPUT"
+        echo "ai-model-count=$(jq -r '.aiModels // 0'       "$RUNNER_TEMP/sbomix-summary.json")" >> "$GITHUB_OUTPUT"
+        echo "ai-threat-count=$(jq -r '.aiThreats // 0'     "$RUNNER_TEMP/sbomix-summary.json")" >> "$GITHUB_OUTPUT"
 
-        CDX="${{ inputs.output-dir }}/bom.cyclonedx.json"
-        SPX="${{ inputs.output-dir }}/bom.spdx.json"
-        AIBOM_J="${{ inputs.output-dir }}/aibom.json"
-        AIBOM_Y="${{ inputs.output-dir }}/aibom.yaml"
+        CDX="$SCAN_OUT/bom.cyclonedx.json"
+        SPX="$SCAN_OUT/bom.spdx.json"
+        AIBOM_J="$SCAN_OUT/aibom.json"
+        AIBOM_Y="$SCAN_OUT/aibom.yaml"
         if [ -f "$CDX" ]; then echo "cyclonedx-path=$CDX" >> "$GITHUB_OUTPUT"; fi
         if [ -f "$SPX" ]; then echo "spdx-path=$SPX" >> "$GITHUB_OUTPUT"; fi
         if [ -f "$AIBOM_J" ]; then
@@ -140,8 +151,8 @@ runs:
           echo "aibom-path=$AIBOM_Y" >> "$GITHUB_OUTPUT"
         fi
 
-        ATR_J="${{ inputs.output-dir }}/agent-trust-report.json"
-        ATR_H="${{ inputs.output-dir }}/agent-trust-report.html"
+        ATR_J="$SCAN_OUT/agent-trust-report.json"
+        ATR_H="$SCAN_OUT/agent-trust-report.html"
         if [ -f "$ATR_J" ]; then echo "agent-trust-report-json-path=$ATR_J" >> "$GITHUB_OUTPUT"; fi
         if [ -f "$ATR_H" ]; then echo "agent-trust-report-html-path=$ATR_H" >> "$GITHUB_OUTPUT"; fi
 
@@ -152,34 +163,71 @@ runs:
       env:
         SBOMIX_API_URL: ${{ inputs.api-url }}
         SBOMIX_API_KEY: ${{ inputs.api-key }}
+        SCAN_OUT: ${{ inputs.output-dir }}
+        SCAN_FORMAT: ${{ inputs.format }}
+        # Branch names are attacker-chosen text (a$(curl...) is a valid ref), so
+        # they come in through env, never pasted into the script.
+        REF_NAME: ${{ github.ref_name }}
       run: |
-        AIBOM_FLAG=""
-        AIBOM_FIELD=""
-        AIBOM_J="${{ inputs.output-dir }}/aibom.json"
-        if [ -f "$AIBOM_J" ]; then
-          AIBOM_FLAG="--slurpfile aibom $AIBOM_J"
-          AIBOM_FIELD="aibom:\$aibom[0],"
+        # An SBOM this format doesn't write can still be there from before the scan.
+        if [ "$SCAN_FORMAT" = "spdx" ] || [ ! -f "$SCAN_OUT/bom.cyclonedx.json" ]; then
+          echo "::error title=SBOMix upload failed::The API needs the CycloneDX file. Set format to both or cyclonedx."
+          exit 1
+        fi
+
+        EXTRA_ARGS=()
+        EXTRA_FIELDS=""
+        if [ "$SCAN_FORMAT" != "cyclonedx" ] && [ -f "$SCAN_OUT/bom.spdx.json" ]; then
+          EXTRA_ARGS+=(--slurpfile spdx "$SCAN_OUT/bom.spdx.json")
+          EXTRA_FIELDS+="spdx:\$spdx[0],"
+        fi
+        if [ -f "$SCAN_OUT/aibom.json" ]; then
+          EXTRA_ARGS+=(--slurpfile aibom "$SCAN_OUT/aibom.json")
+          EXTRA_FIELDS+="aibom:\$aibom[0],"
         fi
 
         jq -n \
-          --arg app    "${{ github.repository }}" \
-          --arg ver    "${{ github.ref_name }}" \
-          --arg commit "${{ github.sha }}" \
-          --arg branch "${{ github.ref_name }}" \
-          --slurpfile cdx   "${{ inputs.output-dir }}/bom.cyclonedx.json" \
-          --slurpfile spdx  "${{ inputs.output-dir }}/bom.spdx.json" \
-          --slurpfile stats /tmp/sbomix-summary.json \
-          $AIBOM_FLAG \
+          --arg app    "$GITHUB_REPOSITORY" \
+          --arg ver    "$REF_NAME" \
+          --arg commit "$GITHUB_SHA" \
+          --arg branch "$REF_NAME" \
+          --slurpfile cdx   "$SCAN_OUT/bom.cyclonedx.json" \
+          --slurpfile stats "$RUNNER_TEMP/sbomix-summary.json" \
+          "${EXTRA_ARGS[@]}" \
           "{app:\$app, version:\$ver, commit:\$commit, branch:\$branch,
-            cyclonedx:\$cdx[0], spdx:\$spdx[0], stats:\$stats[0], ${AIBOM_FIELD}\"_source\":\"github-action\"}" \
-        | curl -sf -X POST "$SBOMIX_API_URL/api/v1/ingest" \
+            cyclonedx:\$cdx[0], stats:\$stats[0], ${EXTRA_FIELDS}\"_source\":\"github-action\"}" \
+        | curl -s -X POST "$SBOMIX_API_URL/api/v1/ingest" \
             -H "Authorization: Bearer $SBOMIX_API_KEY" \
             -H "Content-Type: application/json" \
-            -d @-
+            -D "$RUNNER_TEMP/sbomix-headers.txt" \
+            -o "$RUNNER_TEMP/sbomix-response.json" \
+            -w '%{http_code}' \
+            -d @- > "$RUNNER_TEMP/sbomix-status.txt"
+
+        STATUS=$(cat "$RUNNER_TEMP/sbomix-status.txt")
+        if [ "$STATUS" -lt 200 ] || [ "$STATUS" -ge 300 ]; then
+          # The API's own message, e.g. "API key expired on 2027-01-02", on one
+          # line so it cannot start another workflow command.
+          MSG=$(jq -r '.error // empty' "$RUNNER_TEMP/sbomix-response.json" 2>/dev/null | tr -d '\r\n' | head -c 300)
+          echo "::error title=SBOMix upload failed::HTTP $STATUS ${MSG}"
+          exit 1
+        fi
+        cat "$RUNNER_TEMP/sbomix-response.json"; echo
+
+        # Warn while there is still time to rotate (14 days or fewer, counted
+        # like the dashboard): the API sends the key's
+        # expiry date, or "never", on every response.
+        EXPIRES=$(grep -i '^sbomix-key-expires:' "$RUNNER_TEMP/sbomix-headers.txt" | tail -1 | cut -d' ' -f2 | tr -d '\r')
+        if [[ "$EXPIRES" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
+          DAYS=$(jq -rn --arg e "$EXPIRES" '((($e | fromdateiso8601) - now) / 86400) | ceil')
+          if [ "$DAYS" -le 14 ]; then
+            echo "::warning title=SBOMix API key expires soon::The SBOMix API key in this workflow expires on ${EXPIRES%%T*} (in $DAYS days). Create a new key in the SBOMix dashboard and update the secret."
+          fi
+        fi
 
     - name: Upload SBOM artifacts
       if: inputs.upload-artifact == 'true'
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: sbom-${{ github.sha }}
         path: ${{ inputs.output-dir }}/
@@ -187,13 +235,15 @@ runs:
 
     - name: PR comment
       if: github.event_name == 'pull_request'
-      uses: actions/github-script@v7
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        SCAN_OUT: ${{ inputs.output-dir }}
       with:
         script: |
           const fs = require('fs');
-          const s = JSON.parse(fs.readFileSync('/tmp/sbomix-summary.json'));
-          const badge = s.critical > 0 ? '🔴' : s.vulnerabilities > 0 ? '🟡' : '🟢';
-          const sha7  = '${{ github.sha }}'.slice(0, 7);
+          const s = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/sbomix-summary.json`));
+          const badge = s.critical > 0 ? '🔴' : s.vulnerabilities > 0 || s.vulnDataIncomplete ? '🟡' : '🟢';
+          const sha7  = process.env.GITHUB_SHA.slice(0, 7);
           const rows = [
             `| Components | **${s.totalComponents}** |`,
             `| Ecosystems | ${(s.ecosystems||[]).join(', ')} |`,
@@ -208,7 +258,7 @@ runs:
           }
 
           let atrSection = '';
-          const atrPath = '${{ inputs.output-dir }}/agent-trust-report.json';
+          const atrPath = `${process.env.SCAN_OUT}/agent-trust-report.json`;
           if (fs.existsSync(atrPath)) {
             const atr = JSON.parse(fs.readFileSync(atrPath));
             const es  = atr.execSummary;
@@ -234,7 +284,12 @@ runs:
               ? `> ⚠️ **${s.critical} critical vulnerabilities found.** Review the SBOM artifact before merging.`
               : s.vulnerabilities > 0
               ? `> ${s.vulnerabilities} vulnerabilities found — none critical. Check the SBOM artifact for details.`
+              : s.vulnDataIncomplete
+              ? '> No known vulnerabilities found in the packages that were checked.'
               : '> ✅ No known vulnerabilities found.',
+            ...(s.vulnDataIncomplete
+              ? ['', '> ⚠️ **Some packages could not be checked for vulnerabilities.** The scan step\'s log says why.']
+              : []),
             atrSection,
           ].join('\n');
           await github.rest.issues.createComment({
@@ -243,11 +298,21 @@ runs:
           });
 
     - name: Fail on critical
-      if: inputs.fail-on-critical == 'true'
+      if: inputs.fail-on-critical == 'true' || inputs.fail-on-incomplete == 'true'
       shell: bash
+      env:
+        FAIL_ON_CRITICAL: ${{ inputs.fail-on-critical }}
+        FAIL_ON_INCOMPLETE: ${{ inputs.fail-on-incomplete }}
       run: |
-        CRITICAL=$(jq -r '.critical' /tmp/sbomix-summary.json)
-        if [ "$CRITICAL" -gt "0" ]; then
-          echo "::error title=SBOMix::$CRITICAL critical vulnerabilities block this merge. Review the SBOM artifact."
-          exit 1
+        STATUS=0
+        if [ "$(jq -r '.vulnDataIncomplete' "$RUNNER_TEMP/sbomix-summary.json")" = "true" ]; then
+          LEVEL=warning
+          if [ "$FAIL_ON_INCOMPLETE" = "true" ]; then LEVEL=error; STATUS=1; fi
+          echo "::$LEVEL title=SBOMix::Some packages could not be checked, so a critical vulnerability may be missing from this result. See the scan step's log."
         fi
+        CRITICAL=$(jq -r '.critical' "$RUNNER_TEMP/sbomix-summary.json")
+        if [ "$FAIL_ON_CRITICAL" = "true" ] && [ "$CRITICAL" -gt "0" ]; then
+          echo "::error title=SBOMix::$CRITICAL critical vulnerabilities block this merge. Review the SBOM artifact."
+          STATUS=1
+        fi
+        exit $STATUS

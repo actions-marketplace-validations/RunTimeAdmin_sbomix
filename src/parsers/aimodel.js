@@ -17,6 +17,7 @@
 const fs     = require('fs');
 const path   = require('path');
 const crypto = require('crypto');
+const { text, names, linkAddress } = require('../component');
 
 // Default ceiling for full-file weight hashing. Files above this are recorded
 // with size only (hashing a multi-GB checkpoint would dominate scan time).
@@ -34,6 +35,7 @@ const SKIP_DIRS = new Set([
 
 // Python packages that signal AI usage — keyed by pip package name (lowercase)
 const AI_PYTHON_PACKAGES = {
+    __proto__: null,   // "constructor" is a package too
     // Core frameworks
     'torch':                  { role: 'framework',    label: 'PyTorch'                    },
     'torchvision':            { role: 'framework',    label: 'PyTorch'                    },
@@ -112,16 +114,16 @@ const MODEL_ID_REGEXPS = [
     /model\s*=\s*["'](gpt-[\w.-]+|claude-[\w.-]+|gemini-[\w.-]+|mistral-[\w.-]+|command-[\w.-]+|llama[\w.-]+)["']/g,
 ];
 
-// .env variable names that reveal which model is in use
+// .env variable names that reveal which model is in use. The value ends with the line.
 const ENV_MODEL_VARS = [
-    { re: /^OPENAI_MODEL\s*=\s*(.+)$/m,          provider: 'openai'      },
-    { re: /^ANTHROPIC_MODEL\s*=\s*(.+)$/m,        provider: 'anthropic'   },
-    { re: /^GEMINI_MODEL\s*=\s*(.+)$/m,           provider: 'google'      },
-    { re: /^MISTRAL_MODEL\s*=\s*(.+)$/m,          provider: 'mistral'     },
-    { re: /^COHERE_MODEL\s*=\s*(.+)$/m,           provider: 'cohere'      },
-    { re: /^(?:HF_MODEL|HUGGINGFACE_MODEL)\s*=\s*(.+)$/m, provider: 'huggingface' },
-    { re: /^MODEL_(?:ID|NAME)\s*=\s*(.+)$/m,      provider: 'unknown'     },
-    { re: /^BEDROCK_MODEL\s*=\s*(.+)$/m,          provider: 'aws'         },
+    { re: /^OPENAI_MODEL[ \t]*=[ \t]*(.+)$/m,          provider: 'openai'      },
+    { re: /^ANTHROPIC_MODEL[ \t]*=[ \t]*(.+)$/m,        provider: 'anthropic'   },
+    { re: /^GEMINI_MODEL[ \t]*=[ \t]*(.+)$/m,           provider: 'google'      },
+    { re: /^MISTRAL_MODEL[ \t]*=[ \t]*(.+)$/m,          provider: 'mistral'     },
+    { re: /^COHERE_MODEL[ \t]*=[ \t]*(.+)$/m,           provider: 'cohere'      },
+    { re: /^(?:HF_MODEL|HUGGINGFACE_MODEL)[ \t]*=[ \t]*(.+)$/m, provider: 'huggingface' },
+    { re: /^MODEL_(?:ID|NAME)[ \t]*=[ \t]*(.+)$/m,      provider: 'unknown'     },
+    { re: /^BEDROCK_MODEL[ \t]*=[ \t]*(.+)$/m,          provider: 'aws'         },
 ];
 
 /**
@@ -146,6 +148,8 @@ function detectAIArtifacts(dir, { maxDepth = 4 } = {}) {
         try { entries = fs.readdirSync(cur, { withFileTypes: true }); } catch { return; }
 
         for (const e of entries) {
+            // Symlinks can point outside the repo (a linked .env, config.json or weight file).
+            if (e.isSymbolicLink()) continue;
             if (e.isDirectory()) {
                 if (!SKIP_DIRS.has(e.name)) walk(path.join(cur, e.name), depth + 1);
                 continue;
@@ -170,6 +174,8 @@ function detectAIArtifacts(dir, { maxDepth = 4 } = {}) {
     return out;
 }
 
+const number = (value) => (Number.isFinite(value) ? value : null);
+
 /**
  * Parse a HuggingFace config.json.
  * Returns null if the file doesn't look like an HF model config.
@@ -179,22 +185,22 @@ function parseHFConfig(filePath) {
         const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
         if (!Object.keys(raw).some(k => HF_CONFIG_SIGNALS.has(k))) return null;
         return {
-            modelId:             raw._name_or_path || null,
-            modelType:           raw.model_type    || null,
-            architectures:       raw.architectures || [],
-            transformersVersion: raw.transformers_version || null,
-            torchDtype:          raw.torch_dtype   || null,
-            datasets:            raw.datasets      || [],
+            modelId:             linkAddress(text(raw._name_or_path)),
+            modelType:           text(raw.model_type),
+            architectures:       names(raw.architectures),
+            transformersVersion: text(raw.transformers_version),
+            torchDtype:          text(raw.torch_dtype),
+            datasets:            names(raw.datasets).map(linkAddress).filter(Boolean),
             // Pillar 1: architecture & parameters
-            precision:           raw.torch_dtype || raw.quantization_config?.bits
-                                    ? (raw.torch_dtype || `${raw.quantization_config.bits}-bit`) : null,
-            quantization:        raw.quantization_config?.quant_method
+            precision:           text(raw.torch_dtype)
+                                    || (number(raw.quantization_config?.bits) ? `${raw.quantization_config.bits}-bit` : null),
+            quantization:        text(raw.quantization_config?.quant_method)
                                     || (raw.quantization_config ? 'quantized' : null),
-            hiddenSize:          raw.hidden_size  || null,
-            numLayers:           raw.num_hidden_layers || raw.n_layer || null,
-            numAttentionHeads:   raw.num_attention_heads || raw.n_head || null,
-            vocabSize:           raw.vocab_size   || null,
-            contextLength:       raw.max_position_embeddings || raw.n_positions || null,
+            hiddenSize:          number(raw.hidden_size) || null,
+            numLayers:           number(raw.num_hidden_layers) || number(raw.n_layer) || null,
+            numAttentionHeads:   number(raw.num_attention_heads) || number(raw.n_head) || null,
+            vocabSize:           number(raw.vocab_size) || null,
+            contextLength:       number(raw.max_position_embeddings) || number(raw.n_positions) || null,
             paramCountEstimate:  estimateParams(raw),
         };
     } catch { return null; }
@@ -203,7 +209,7 @@ function parseHFConfig(filePath) {
 // Rough parameter-count estimate from transformer config dimensions, when the
 // model card doesn't state it. Order-of-magnitude only; labeled as estimate.
 function estimateParams(cfg) {
-    const h = cfg.hidden_size, l = cfg.num_hidden_layers || cfg.n_layer, v = cfg.vocab_size;
+    const h = number(cfg.hidden_size), l = number(cfg.num_hidden_layers) || number(cfg.n_layer), v = number(cfg.vocab_size);
     if (!h || !l) return null;
     // ~ embeddings + per-layer (attention 4·h² + MLP ~8·h²) ≈ 12·l·h² + 2·v·h
     const est = 12 * l * h * h + 2 * (v || 0) * h;
@@ -304,7 +310,7 @@ function scanEnvFilesForModels(envFiles) {
         for (const { re, provider } of ENV_MODEL_VARS) {
             const m = re.exec(src);
             if (m) {
-                const modelId = m[1].replace(/^["'\s]+|["'\s]+$/g, '').split('#')[0].trim();
+                const modelId = linkAddress(m[1].slice(0, 300).split(/[#;]|(?:^|\s)[\w-]+\s*=/)[0].replace(/^["'\s]+|["'\s]+$/g, ''));
                 if (modelId) out.push({ modelId, provider, sourceFile: fp });
             }
         }

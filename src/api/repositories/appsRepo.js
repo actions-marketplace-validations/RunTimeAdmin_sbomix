@@ -1,5 +1,8 @@
 'use strict';
 
+// Lowest first. Sorting the names themselves would put LOW above CRITICAL.
+const SEVERITIES = `ARRAY['UNKNOWN','NONE','INFO','LOW','MEDIUM','HIGH','CRITICAL']`;
+
 async function listApps(db, orgId) {
     const { rows } = await db.query(
         `SELECT a.id, a.name, a.repo_url,
@@ -69,7 +72,7 @@ async function getLatestSbomForAgentTrustReport(db, orgId, appName) {
     return rows[0] || null;
 }
 
-async function getVulns(db, orgId, appId) {
+async function getVulns(db, orgId, appId, { limit, offset }) {
     const { rows } = await db.query(
         `SELECT v.osv_id, v.cve_id, v.severity, v.cvss_score,
                 v.fixed_version, v.title, v.kev,
@@ -83,17 +86,19 @@ async function getVulns(db, orgId, appId) {
                                     AND vx.osv_id = v.osv_id AND vx.org_id = $1
          WHERE ls.app_id = $2
            AND (vx.status IS NULL OR vx.status != 'not_affected')
-         ORDER BY v.cvss_score DESC NULLS LAST, v.severity, c.name`,
-        [orgId, appId]
+         ORDER BY v.cvss_score DESC NULLS LAST, v.severity, c.name
+         LIMIT $3 OFFSET $4`,
+        [orgId, appId, limit + 1, offset]
     );
     return rows;
 }
 
-async function getComponents(db, orgId, appId) {
+async function getComponents(db, orgId, appId, { limit, offset }) {
     const { rows } = await db.query(
         `SELECT c.name, c.version, c.ecosystem, c.purl,
                 COUNT(v.id) FILTER (WHERE vx.status IS NULL OR vx.status != 'not_affected') AS vuln_count,
-                MAX(v.severity) AS max_severity
+                (${SEVERITIES})[MAX(array_position(${SEVERITIES}, v.severity))
+                    FILTER (WHERE vx.status IS NULL OR vx.status != 'not_affected')] AS max_severity
          FROM app_latest_sboms ls
          JOIN sbom_components sc    ON sc.sbom_id = ls.sbom_id
          JOIN components c          ON c.id = sc.component_id
@@ -102,8 +107,9 @@ async function getComponents(db, orgId, appId) {
                                      AND vx.osv_id = v.osv_id AND vx.org_id = $1
          WHERE ls.app_id = $2
          GROUP BY c.name, c.version, c.ecosystem, c.purl
-         ORDER BY vuln_count DESC, c.name`,
-        [orgId, appId]
+         ORDER BY vuln_count DESC, c.name
+         LIMIT $3 OFFSET $4`,
+        [orgId, appId, limit + 1, offset]
     );
     return rows;
 }
@@ -119,13 +125,14 @@ async function getVulnsForExplain(db, orgId, appId) {
          LEFT JOIN vex_statements vx
                 ON vx.component_id = c.id AND vx.osv_id = v.osv_id AND vx.org_id = $1
          WHERE ls.app_id = $2 AND (vx.status IS NULL OR vx.status != 'not_affected')
-         ORDER BY v.severity DESC NULLS LAST`,
+         ORDER BY array_position(${SEVERITIES}, v.severity) DESC NULLS LAST, v.cvss_score DESC NULLS LAST
+         LIMIT 1000`,
         [orgId, appId]
     );
     return rows;
 }
 
-async function searchByCveOrOsv(db, orgId, id) {
+async function searchByCveOrOsv(db, orgId, id, { limit, offset }) {
     const { rows } = await db.query(
         `SELECT
            a.name              AS app,
@@ -147,8 +154,9 @@ async function searchByCveOrOsv(db, orgId, id) {
                                     AND vx.osv_id = v.osv_id
                                     AND vx.org_id = v.org_id
          WHERE v.org_id = $1 AND (v.cve_id = $2 OR v.osv_id = $2)
-         ORDER BY v.cvss_score DESC NULLS LAST, a.name`,
-        [orgId, id]
+         ORDER BY v.cvss_score DESC NULLS LAST, a.name
+         LIMIT $3 OFFSET $4`,
+        [orgId, id, limit + 1, offset]
     );
     return rows;
 }
@@ -191,13 +199,20 @@ async function getReport(db, orgId) {
                COUNT(DISTINCT a.id)  AS total_apps,
                COUNT(DISTINCT c.id)  AS unique_components,
                COUNT(DISTINCT v.id)  AS total_vulnerabilities,
-               SUM(CASE WHEN v.severity = 'CRITICAL' THEN 1 ELSE 0 END) AS critical,
-               SUM(CASE WHEN v.severity = 'HIGH'     THEN 1 ELSE 0 END) AS high
+               COUNT(DISTINCT v.id) FILTER (WHERE v.severity = 'CRITICAL') AS critical,
+               COUNT(DISTINCT v.id) FILTER (WHERE v.severity = 'HIGH')     AS high
              FROM applications a
              LEFT JOIN app_latest_sboms ls  ON ls.app_id = a.id
              LEFT JOIN sbom_components sc   ON sc.sbom_id = ls.sbom_id
              LEFT JOIN components c         ON c.id = sc.component_id
-             LEFT JOIN vulnerabilities v    ON v.component_id = c.id
+             LEFT JOIN vulnerabilities v    ON v.component_id = c.id AND v.org_id = $1
+               AND NOT EXISTS (
+                 SELECT 1 FROM vex_statements vx
+                 WHERE vx.component_id = v.component_id
+                   AND vx.osv_id = v.osv_id
+                   AND vx.org_id = v.org_id
+                   AND vx.status = 'not_affected'
+               )
              WHERE a.org_id = $1`,
             [orgId]
         ),

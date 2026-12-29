@@ -4,12 +4,11 @@ const express = require('express');
 const db      = require('../db');
 const { requireScope }         = require('../middleware/auth');
 const { ingestLimiter }        = require('../middleware/rateLimits');
-const { executeIngestTx }      = require('../services/ingestService');
+const { executeIngestTx, isOldForm, PlanLimitError } = require('../services/ingestService');
 const { osvEnrichAsync }       = require('../services/postIngestAnalysis');
 const { sendVulnAlertIfNew }   = require('../services/emailService');
 const { validateCycloneDX }    = require('../../generators/cyclonedx');
-const { applyKEVAfterIngest }  = require('../../kev');
-const { PLAN_LIMITS, resolveEffectivePlan } = require('../stripe');
+const { applyKEVAfterIngest }  = require('../services/kevService');
 
 const router = express.Router();
 
@@ -34,6 +33,9 @@ router.post('/api/v1/ingest', ingestLimiter, requireScope('sbom:ingest'), async 
     if ((cyclonedx.components?.length ?? 0) > MAX_COMPONENTS) {
         return res.status(400).json({ error: `SBOM may not contain more than ${MAX_COMPONENTS} components` });
     }
+    if (isOldForm({ cyclonedx, aibom })) {
+        return res.status(400).json({ error: 'These AI reports are in the form of an older sbomix version. Update sbomix, scan again and upload the new files.' });
+    }
     if (version  !== undefined && (typeof version  !== 'string' || version.length  > 100)) {
         return res.status(400).json({ error: 'version must be a string ≤ 100 characters' });
     }
@@ -55,57 +57,26 @@ router.post('/api/v1/ingest', ingestLimiter, requireScope('sbom:ingest'), async 
         }
     }
 
-    // ── Enforce plan limits ──
     try {
-        const { rows: orgRows } = await db.query(
-            `SELECT plan, subscription_status, trial_ends_at FROM organizations WHERE id = $1`, [req.org.id]
-        );
-        const plan   = resolveEffectivePlan(orgRows[0]?.plan, orgRows[0]?.trial_ends_at);
-        const limits = PLAN_LIMITS[plan] || PLAN_LIMITS.free;
-
-        const { rows: appRows } = await db.query(
-            `SELECT COUNT(*) AS cnt FROM applications WHERE org_id = $1`, [req.org.id]
-        );
-        const existingApp = await db.query(
-            `SELECT id FROM applications WHERE org_id = $1 AND name = $2`, [req.org.id, appName]
-        );
-        const isNewApp = existingApp.rows.length === 0;
-        if (isNewApp && Number(appRows[0].cnt) >= limits.apps) {
-            return res.status(402).json({
-                error: `Your ${plan} plan supports up to ${limits.apps} app${limits.apps === 1 ? '' : 's'}. Upgrade to add more.`,
-                upgrade: true,
-            });
-        }
-
-        const { rows: scanRows } = await db.query(
-            `SELECT COUNT(*) AS cnt FROM sboms
-             WHERE org_id = $1 AND created_at >= date_trunc('month', NOW())`, [req.org.id]
-        );
-        if (Number(scanRows[0].cnt) >= limits.scansPerMonth) {
-            return res.status(402).json({
-                error: `Monthly scan limit reached (${limits.scansPerMonth.toLocaleString()} for ${plan} plan). Upgrade or wait until next month.`,
-                upgrade: true,
-            });
-        }
-    } catch (limitErr) {
-        console.error('[ingest/plan-check]', limitErr.message);
-        return res.status(500).json({ error: 'Internal server error' });
-    }
-
-    try {
-        const { sbomId, purlToCompId, appId } = await db.tx((client) =>
+        const { sbomId, purlToCompId, appId, ai } = await db.tx((client) =>
             executeIngestTx(client, req.org.id, appName, { version, commit, branch, cyclonedx, spdx, stats, aibom })
         );
 
+        // What was stored (derived from the AI-BOM), not what the client claimed.
         res.status(201).json({
             sbomId,
-            aiModels:         stats?.aiModels         ?? 0,
-            aiThreats:        stats?.aiThreats         ?? 0,
-            aiCritical:       stats?.aiCritical        ?? 0,
-            leastAgencyScore: stats?.leastAgencyScore  ?? null,
+            aiModels:         ai.aiModels,
+            aiThreats:        ai.aiThreats,
+            aiCritical:       ai.aiCritical,
+            leastAgencyScore: ai.leastAgencyScore,
         });
 
-        if (!cyclonedx.vulnerabilities?.length && purlToCompId.size > 0) {
+        // shortcut: OSV/KEV enrichment and the alert email run in this process after
+        // the 201; a restart in the middle drops them for this SBOM, with no retry (the
+        // scan worker does the same). Upgrade to a job the worker picks up from the
+        // database once SBOM volume means a lost enrichment could go unnoticed.
+        // An SBOM without ratings (the CLI up to 2.2.0 sent none) gets them from OSV.
+        if (!cyclonedx.vulnerabilities?.some((v) => v?.ratings?.length) && purlToCompId.size > 0) {
             osvEnrichAsync(req.org.id, cyclonedx.components.filter(c => c.purl), purlToCompId, sbomId)
                 .then(() => {
                     applyKEVAfterIngest(req.org.id);
@@ -118,6 +89,9 @@ router.post('/api/v1/ingest', ingestLimiter, requireScope('sbom:ingest'), async 
                 .catch(err => console.error('[vuln-alert]', err.message));
         }
     } catch (err) {
+        if (err instanceof PlanLimitError) {
+            return res.status(402).json({ error: err.message, upgrade: true });
+        }
         console.error('[ingest]', err.message);
         res.status(500).json({ error: 'Ingest failed' });
     }

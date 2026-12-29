@@ -2,61 +2,71 @@
 
 const fs = require('fs');
 const yaml = require('yaml');
-const { createComponent, parseIntegritySRI } = require('../component');
+const { createComponent, unreadPart, parseIntegritySRI, LOGIN, UNKNOWN, EXACT } = require('../component');
+const { installed, PACKAGE_NAME } = require('./npm');
 
 /**
  * Parse pnpm-lock.yaml
- * Supports lockfileVersion 5.x, 6.x (pnpm 7-8), and 9.x (pnpm 9+)
+ * Supports lockfileVersion 5.x (pnpm 3-7), 6.x (pnpm 8), and 9.x (pnpm 9+)
  */
 function parsePnpmLock(filePath) {
-    const raw  = fs.readFileSync(filePath, 'utf8');
-    const data = loadPnpmYaml(raw);
-    const ver  = String(data.lockfileVersion || '6');
-    const major = parseInt(ver.split('.')[0], 10);
-
-    if (major >= 9) return parsePnpmV9(data);
-    return parsePnpmV6(data);
+    const text = fs.readFileSync(filePath, 'utf8');
+    // Some locks (pnpm's own repo) have several documents.
+    const docs = yaml.parseAllDocuments(text, { logLevel: 'error' });
+    const components = docs.map((d) => d.toJS()).filter((d) => d && typeof d === 'object').flatMap(parseDocument);
+    // With an error in the YAML (merge conflict markers, say) packages can be missing. pnpm's
+    // own YAML reader can also take a file it didn't write for something else than ours does,
+    // and it merges the halves of a conflict itself.
+    if (docs.some((d) => d.errors.length || !isPlain(d)) || /\r(?!\n)/.test(text)
+        || ['<<<<<<<', '=======', '>>>>>>>'].every((mark) => text.includes(mark))) components.push(unreadPart('npm'));
+    return components;
 }
 
-// A pnpm-lock.yaml is usually one YAML document, but some real locks (e.g.
-// pnpm's own repo) concatenate multiple lockfileVersion documents. yaml.parse()
-// throws on those ("Source contains multiple documents"), so parse them all and
-// merge the maps — losing no packages, and never aborting the scan.
-function loadPnpmYaml(raw) {
-    const docs = yaml.parseAllDocuments(raw)
-        .map((d) => d.toJS())
-        .filter((d) => d && typeof d === 'object');
-    if (docs.length === 0) return {};
-    if (docs.length === 1) return docs[0];
+// Without anchors, aliases, tags, merge keys, or keys that aren't text
+function isPlain(doc) {
+    let plain = true;
+    const stop = () => {
+        plain = false;
+        return yaml.visit.BREAK;
+    };
+    yaml.visit(doc, {
+        Alias: stop,
+        Value: (_, node) => (node.anchor || node.tag ? stop() : undefined),
+        Pair: (_, { key }) => (yaml.isScalar(key) && !['', '<<', '__proto__'].includes(asText(key.value)) ? undefined : stop()),
+    });
+    return plain;
+}
 
-    const merged = {};
-    for (const doc of docs) {
-        for (const [k, v] of Object.entries(doc)) {
-            if (v && typeof v === 'object' && !Array.isArray(v) && merged[k] && typeof merged[k] === 'object') {
-                Object.assign(merged[k], v); // merge maps like packages / snapshots / importers
-            } else if (merged[k] === undefined) {
-                merged[k] = v;
-            }
-        }
-    }
-    return merged;
+function parseDocument(data) {
+    const major = parseInt(String(data.lockfileVersion || '6'), 10);
+    if (major >= 9) return parsePnpmV9(data);
+    const { snapshots, importers } = data;   // an older format has no snapshots
+    return [...parsePnpmV6(data, major < 6), ...(snapshots ? parsePnpmV9({ snapshots, importers }) : [])];
 }
 
 // ── v9 format (pnpm 9+) ────────────────────────────────────────────────────
 // packages:  name@version → resolution metadata
-// snapshots: name@version → resolved dependency graph
+// snapshots: name@version(peers) → resolved dependency graph. pnpm installs what is in here,
+//            with the fields of its `packages` entry added.
 // importers: workspace paths → direct dep specs
 function parsePnpmV9(data) {
-    const packages   = data.packages   || {};
-    const snapshots  = data.snapshots  || {};
+    const packages   = Object.entries(data.packages || {});
+    const snapshots  = Object.entries(data.snapshots || {});
     const importers  = data.importers  || { '.': data };
     const components = [];
-    const purlMap    = {};   // "name@version" → purl
+    const others     = [];
+    const purlMap    = new Map();   // "name@version" → purl
+    const compByKey  = new Map();
 
-    // First pass: build components from packages map
-    for (const [key, pkg] of Object.entries(packages)) {
-        const { name, version } = splitKey(key);
-        if (!name || !version) continue;
+    // First pass: build components from packages, and from snapshots that say more than links
+    const known = new Set(packages.map(([key]) => withoutPeers(key)));
+    const more  = snapshots.filter(([key, snap]) => !known.has(withoutPeers(key)) || snap?.version || snap?.resolution);
+    for (const [key, value] of [...packages, ...more]) {
+        const pkg = value || {};
+        const id  = splitKey(key);
+        if (isLink(id.version)) id.version = undefined;
+        const [{ name, version }, ...rest] = fromEntry(key, id, pkg);
+        for (const other of rest) others.push(createComponent({ ...other, ecosystem: 'npm', scope: 'required' }));
 
         const integrity = pkg.resolution?.integrity;
         const hashes    = integrity ? parseIntegritySRI(integrity) : [];
@@ -66,48 +76,51 @@ function parsePnpmV9(data) {
             license: pkg.license || null,
             scope: 'required',
         });
-        purlMap[key] = comp.purl;
+        if (!compByKey.has(withoutPeers(key))) {
+            purlMap.set(withoutPeers(key), comp.purl);
+            compByKey.set(withoutPeers(key), comp);
+        }
         components.push(comp);
     }
-
-    // Build lookup index for O(1) component resolution in the next two passes
-    const compByKey = new Map(components.map(c => [`${c.name}@${c.version}`, c]));
+    // An alias has the whole key as its version.
+    const purlOf = (name, version) => purlMap.get(`${name}@${withoutPeers(version)}`) || purlMap.get(withoutPeers(version));
 
     // Second pass: wire dependency edges from snapshots
-    for (const [key, snap] of Object.entries(snapshots)) {
-        if (!snap.dependencies) continue;
-        const { name, version } = splitKey(key);
-        const comp = compByKey.get(`${name}@${version}`);
+    for (const [key, snap] of snapshots) {
+        const deps = { ...snap?.dependencies, ...snap?.optionalDependencies };
+        const comp = compByKey.get(withoutPeers(key));
         if (!comp) continue;
 
-        for (const [depName, depVer] of Object.entries(snap.dependencies)) {
-            const depPurl = purlMap[`${depName}@${depVer}`];
+        for (const [depName, depVer] of Object.entries(deps)) {
+            const depPurl = purlOf(depName, depVer);
             if (depPurl) comp.dependsOn.push(depPurl);
         }
     }
 
-    // Mark dev deps from importers
-    for (const importer of Object.values(importers)) {
-        markDevDeps(importer.devDependencies || {}, compByKey);
-    }
+    markDevDeps(importers, components, purlOf);
 
-    return components;
+    return [...components, ...others];
 }
 
-// ── v6 format (pnpm 7-8) ───────────────────────────────────────────────────
-// packages: /name@version → resolution + dependencies (version strings)
+// ── v6 format (pnpm 8) and v5 (pnpm 3-7) ───────────────────────────────────
+// packages: /name@version → resolution + dependencies (version strings), in v5 /name/version
 // dependencies / devDependencies at root for direct deps
-function parsePnpmV6(data) {
+function parsePnpmV6(data, isV5) {
     const packages   = data.packages || {};
     const components = [];
-    const purlMap    = {};   // "/name@version" → purl
+    const others     = [];
+    const purlMap    = new Map();   // "/name@version" → purl
+    // An alias, and a package from git or another registry, has the whole key as its version.
+    const purlOf     = (name, version) => purlMap.get(`/${name}${isV5 ? '/' : '@'}${version}`) || purlMap.get(version);
 
     // First pass: build all components
-    for (const [key, pkg] of Object.entries(packages)) {
+    for (const [key, value] of Object.entries(packages)) {
+        const pkg = value || {};
         // Strip leading "/" from key
-        const stripped = key.startsWith('/') ? key.slice(1) : key;
-        const { name, version } = splitKey(stripped);
-        if (!name || !version) continue;
+        const stripped = (isV5 ? fromV5Key(key) : key).replace(/^\//, '');
+        const scope    = pkg.dev ? 'dev' : 'required';
+        const [{ name, version }, ...rest] = fromEntry(stripped, pkg.name ? splitNamed(stripped, pkg) : splitKey(stripped), pkg);
+        for (const other of rest) others.push(createComponent({ ...other, ecosystem: 'npm', scope }));
 
         const integrity = pkg.resolution?.integrity;
         const hashes    = integrity ? parseIntegritySRI(integrity) : [];
@@ -115,41 +128,30 @@ function parsePnpmV6(data) {
         const comp = createComponent({
             name, version, ecosystem: 'npm', hashes,
             license: pkg.license || null,
-            scope: pkg.dev ? 'dev' : 'required',
+            scope,
         });
-        purlMap[key] = comp.purl;
+        purlMap.set(key, comp.purl);
 
         // Store raw dep refs for resolution in second pass
-        if (pkg.dependencies) {
-            comp._depRefs = Object.entries(pkg.dependencies).map(
-                ([n, v]) => (v.startsWith('/') ? v : `/${n}@${v}`)
-            );
-        }
+        comp._depRefs = Object.entries({ ...pkg.dependencies, ...pkg.optionalDependencies });
 
         components.push(comp);
     }
 
     // Second pass: resolve dep refs to purls
     for (const comp of components) {
-        for (const ref of (comp._depRefs || [])) {
-            const depPurl = purlMap[ref];
+        for (const [depName, depVer] of comp._depRefs) {
+            const depPurl = purlOf(depName, asText(depVer));
             if (depPurl) comp.dependsOn.push(depPurl);
         }
         delete comp._depRefs;
     }
 
-    // Mark dev deps declared at root (catches cases pkg.dev wasn't set)
-    const compByKeyV6 = new Map(components.map(c => [`${c.name}@${c.version}`, c]));
+    // Catches cases pkg.dev wasn't set
     const importers = data.importers || {};
-    if (Object.keys(importers).length > 0) {
-        for (const importer of Object.values(importers)) {
-            markDevDeps(importer.devDependencies || {}, compByKeyV6);
-        }
-    } else {
-        markDevDeps(data.devDependencies || {}, compByKeyV6);
-    }
+    markDevDeps(Object.keys(importers).length > 0 ? importers : { '.': data }, components, purlOf);
 
-    return components;
+    return [...components, ...others];
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────
@@ -160,25 +162,91 @@ function parsePnpmV6(data) {
  */
 function splitKey(key) {
     // Strip parenthesized peer suffixes: name@1.0.0(react@18.0.0) → name@1.0.0
-    const clean = key.replace(/\([^)]*\)/g, '').trim();
+    const clean = withoutPeers(key);
 
-    if (clean.startsWith('@')) {
-        // Scoped: @scope/name@version
-        const idx = clean.indexOf('@', 1);
-        if (idx === -1) return { name: clean, version: undefined };
-        return { name: clean.slice(0, idx), version: clean.slice(idx + 1) };
-    }
-
-    const idx = clean.lastIndexOf('@');
-    if (idx <= 0) return { name: clean, version: undefined };
+    // The first "@" after the name's own: the version can be a link with an "@" in it.
+    const idx = clean.indexOf('@', 1);
+    if (idx === -1) return { name: clean, version: undefined };
     return { name: clean.slice(0, idx), version: clean.slice(idx + 1) };
 }
 
-function markDevDeps(devDeps, compByKey) {
-    for (const [name, spec] of Object.entries(devDeps)) {
-        const ver  = typeof spec === 'object' ? spec.version : spec;
-        const comp = compByKey.get(`${name}@${ver}`);
-        if (comp) comp.scope = 'dev';
+/**
+ * Name and version of a pnpm 7-8 entry that has them as fields. The key of a git, tarball
+ * or local dependency is a link. If it has an "@" (a leading one aside) it can hold a
+ * name and version too, as in "npm.example.com/name@1.0.0": those have to be the same.
+ */
+function splitNamed(key, pkg) {
+    const text    = (value) => asText(value).trim() || UNKNOWN;
+    const name    = text(pkg.name);
+    const version = text(pkg.version);
+    const bare    = withoutPeers(key);
+    const inKey   = /^(?:[^@]*\/)?((?:@[^/@]+\/)?[^/@]+@[^/@]+)$/.exec(bare);
+    const isSame  = inKey ? inKey[1] === `${name}@${version}` : !/.@/s.test(bare);
+    return { name, version: isSame ? version : UNKNOWN };
+}
+
+const isLink = (version) => /[/:]/.test(version);
+const asText = (value) => (['string', 'number'].includes(typeof value) ? String(value) : '');
+
+// "a@1.0.0(b@2.0.0(c@3.0.0))(d@4.0.0)" → "a@1.0.0"
+function withoutPeers(key) {
+    const text = asText(key).trim();
+    let end = text.length, depth = 0;
+    for (let i = end - 1; i >= 0 && (depth > 0 || text[i] === ')'); i--) {
+        if (text[i] === ')') depth++;
+        if (text[i] === '(' && --depth === 0) end = i;
+    }
+    return text.slice(0, end);
+}
+
+// "/@scope/name/1.2.3_react@17.0.2" → "/@scope/name@1.2.3", the key pnpm 8 uses. The peers
+// come after a "/" in the oldest files. Other keys are links.
+function fromV5Key(key) {
+    return key.replace(/^([^/@]*\/(?:@[^/]+\/)?[^/]+)\/(\d+\.\d+\.\d+[^/_]*)(?:[/_].*)?$/s, '$1@$2');
+}
+
+/**
+ * The packages an entry can install, the one pnpm takes first: from its source, then with
+ * the version in its fields, then in its key. A key without a package name in it is a link,
+ * and "token@host/x" is one too.
+ * @returns {Array<{ name: string, version: string }>}
+ */
+function fromEntry(key, id, pkg) {
+    const bare    = withoutPeers(key);
+    const isNamed = pkg.name || !(LOGIN.test(bare) || /^[^/@]+@[^/:@]+\//.test(bare));
+    const entry   = PACKAGE_NAME.test(id.name) && isNamed ? id : { name: UNKNOWN, version: UNKNOWN };
+    const tarball = pkg.resolution?.tarball;
+    const found   = installed({ ...entry, resolved: tarball });
+
+    const inKey = splitKey(key).version;
+    if (inKey && !isLink(inKey) && entry.version !== UNKNOWN) {
+        const own = asText(pkg.version).trim() || (pkg.version ? UNKNOWN : '');
+        if (own && own !== entry.version) found.splice(tarball ? 1 : 0, 0, { name: entry.name, version: EXACT.test(own) ? own : UNKNOWN });
+        if (pkg.resolution?.type) found.unshift({ name: entry.name, version: UNKNOWN });   // git or a folder
+    }
+    return found.map(({ name, version }) => ({ name, version: version || UNKNOWN }));
+}
+
+/**
+ * Mark the direct dev dependencies, except those that something shipped needs too.
+ * @param {(name: string, version: string) => string|undefined} purlOf
+ */
+function markDevDeps(importers, components, purlOf) {
+    const direct = (type) => Object.values(importers).flatMap((importer) => Object.entries(importer?.[type] || {}))
+        .map(([name, spec]) => purlOf(name, asText(spec?.version ?? spec)));
+    const needs = new Map();   // purl → purls, for a package with several sets of peers too
+    for (const comp of components) {
+        if (!needs.has(comp.purl)) needs.set(comp.purl, []);
+        needs.get(comp.purl).push(comp.dependsOn);
+    }
+
+    const shipped = new Set([...direct('dependencies'), ...direct('optionalDependencies')]);
+    for (const purl of shipped) {   // the set grows as it goes
+        for (const dep of (needs.get(purl) || []).flat()) shipped.add(dep);
+    }
+    const dev = new Set(direct('devDependencies').filter((purl) => !shipped.has(purl)));
+    for (const comp of components) {
+        if (dev.has(comp.purl)) comp.scope = 'dev';
     }
 }
 

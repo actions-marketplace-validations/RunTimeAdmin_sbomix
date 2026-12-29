@@ -168,10 +168,12 @@ program
     .option('--no-licenses',            'Skip deps.dev license enrichment')
     .option('--no-recursive',           'Do not recurse into subdirectories')
     .option('--no-docker',              'Skip Dockerfile audit')
+    .option('--resolve-maven',          'Run mvn dependency:tree for the full Maven graph. Runs Maven inside the scanned project: only use it on code you trust')
     .option('--format <fmt>',           'Output format: both|cyclonedx|spdx',      'both')
     .option('--aibom-format <fmt>',     'AI-BOM format: json|yaml',                'json')
     .option('--profile <name>',         'Report profile: crypto-agent (adds signing-surface + MCP tool-surface report)')
     .option('--cra',                    'CRA readiness — plain-language evidence & gap report (EU Cyber Resilience Act)')
+    .option('--prompt-snippets',        'Copy the first 400 chars of each prompt file (CLAUDE.md, AGENTS.md...) into the AI-BOM')
     .option('--ai-bom',                 'AI-BOM report — models, providers, datasets, MCP servers & agent tooling as supply-chain components')
     .option('--license-check',          'Flag forbidden/restricted licenses; exit 1 if any found')
     .option('--explain',                'AI remediation advice (requires EXPLAIN_API_KEY; defaults to Claude Haiku)')
@@ -216,10 +218,10 @@ async function runScan(source, opts) {
                 cleanup   = cloned.cleanup;
                 commitSha = cloned.commitSha;
                 repoName  = repoName || target.repo;
-                repoVer   = repoVer  || target.ref || commitSha?.slice(0, 7) || 'unknown';
+                repoVer   = repoVer  || cloned.ref || commitSha?.slice(0, 7) || 'unknown';
 
                 if (!opts.json) {
-                    process.stdout.write(`  Scanning ${target.owner}/${target.repo}${target.ref ? `@${target.ref}` : ''}\n\n`);
+                    process.stdout.write(`  Scanning ${target.owner}/${target.repo}${cloned.ref ? `@${cloned.ref}` : ''}\n\n`);
                 }
             } else {
                 scanDir  = path.resolve(source);
@@ -240,7 +242,9 @@ async function runScan(source, opts) {
                 licenses:    opts.licenses,
                 recursive:   opts.recursive,
                 docker:      opts.docker,
+                resolveMaven: opts.resolveMaven === true,
                 format:      opts.format,
+                promptSnippets: opts.promptSnippets,
                 sourceLabel: source,   // what the user typed — used in the "no lock files" message
             });
 
@@ -351,8 +355,7 @@ async function runScan(source, opts) {
                             shownBase.add(img.raw);
 
                             const imgVulns = result.components
-                                .filter((c) => c.ecosystem === 'container' && c.name === img.name)
-                                .flatMap((c) => c.vulnerabilities || []);
+                                .find((c) => c.baseImage === img.raw)?.vulnerabilities || [];
 
                             if (imgVulns.length === 0) {
                                 console.log(dim(`  base: ${img.raw}  ·  no CVE data`));
@@ -488,6 +491,7 @@ program.addCommand(
         .option('-o, --out <dir>', 'Output directory', '.')
         .option('--token <token>', 'GitHub token for private repos (or set $GITHUB_TOKEN)')
         .option('--no-vulns',      'Skip OSV vulnerability enrichment')
+        .option('--resolve-maven',  'Run mvn dependency:tree for the full Maven graph (runs Maven inside the project: trusted code only)')
         .action((source, opts) => runScan(source, { ...opts, cra: true }))
 );
 
@@ -499,6 +503,7 @@ program.addCommand(
         .option('-o, --out <dir>', 'Output directory', '.')
         .option('--token <token>', 'GitHub token for private repos (or set $GITHUB_TOKEN)')
         .option('--no-vulns',      'Skip OSV vulnerability enrichment')
+        .option('--resolve-maven',  'Run mvn dependency:tree for the full Maven graph (runs Maven inside the project: trusted code only)')
         .action((source, opts) => runScan(source, { ...opts, aiBom: true }))
 );
 

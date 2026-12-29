@@ -11,8 +11,11 @@
  */
 
 const crypto = require('crypto');
+const { hexHashes } = require('../component');
+const { isExpression } = require('./licenses');
 
 const SPDX_VERSION = 'SPDX-2.3';
+const NOASSERTION  = 'NOASSERTION';
 
 /**
  * Generate an SPDX 2.3 document.
@@ -30,9 +33,14 @@ function generateSPDX(components, meta = {}) {
     const namespace = `https://sbomix.com/sbom/${docName}-${shortHash()}`;
 
     // Compute SPDX IDs once — reused by packages and relationships
-    const spdxIds = new Map(deduped.map((c) => [c.purl, `SPDXRef-${sanitizeSpdxId(c.purl)}`]));
+    const spdxIds = uniqueIds(deduped.map((comp) => comp.purl), (purl) => `SPDXRef-${sanitizeSpdxId(purl)}`);
 
-    const packages = deduped.map((comp) => spdxPackage(comp, spdxIds.get(comp.purl)));
+    // A license that isn't on the SPDX list has an id of its own, with its text in the document.
+    const otherLicenses = uniqueIds(
+        deduped.flatMap((comp) => comp.licenses || []).filter((license) => license !== NOASSERTION && !isExpression(license)),
+        (license) => `LicenseRef-${sanitizeSpdxId(license.replace(/^LicenseRef-(?=.)/, ''))}`);
+
+    const packages = deduped.map((comp) => spdxPackage(comp, spdxIds.get(comp.purl), otherLicenses));
     const relationships = buildRelationships(deduped, spdxIds);
 
     return {
@@ -49,17 +57,20 @@ function generateSPDX(components, meta = {}) {
             ],
             licenseListVersion: '3.22',
         },
+        ...(otherLicenses.size > 0 && {
+            hasExtractedLicensingInfos: [...otherLicenses].map(([license, id]) => ({ licenseId: id, extractedText: license })),
+        }),
         packages,
         relationships,
     };
 }
 
-function spdxPackage(comp, spdxId) {
+function spdxPackage(comp, spdxId, otherLicenses) {
     const pkg = {
         SPDXID: spdxId,
         name: comp.name,
         versionInfo: comp.version,
-        downloadLocation: comp.homepage || 'NOASSERTION',
+        downloadLocation: comp.homepage || NOASSERTION,
         filesAnalyzed: false,
         externalRefs: [{
             referenceCategory: 'PACKAGE-MANAGER',
@@ -70,18 +81,14 @@ function spdxPackage(comp, spdxId) {
 
     if (comp.description) pkg.comment = comp.description;
 
-    if (comp.licenses && comp.licenses.length > 0) {
-        pkg.licenseConcluded = comp.licenses.join(' AND ');
-        pkg.licenseDeclared = comp.licenses.join(' AND ');
-    } else {
-        pkg.licenseConcluded = 'NOASSERTION';
-        pkg.licenseDeclared = 'NOASSERTION';
-    }
+    pkg.licenseConcluded = licenseExpression(comp.licenses, otherLicenses);
+    pkg.licenseDeclared = pkg.licenseConcluded;
 
-    pkg.copyrightText = 'NOASSERTION';
+    pkg.copyrightText = NOASSERTION;
 
-    if (comp.hashes && comp.hashes.length > 0) {
-        pkg.checksums = comp.hashes.map((h) => ({
+    const hashes = hexHashes(comp.hashes);
+    if (hashes.length > 0) {
+        pkg.checksums = hashes.map((h) => ({
             algorithm: h.alg.replace('-', ''),  // SHA-256 -> SHA256
             checksumValue: h.content,
         }));
@@ -90,11 +97,17 @@ function spdxPackage(comp, spdxId) {
     return pkg;
 }
 
+function licenseExpression(licenses = [], otherLicenses) {
+    const parts = [...new Set(licenses)].filter((license) => license !== NOASSERTION).map((license) => otherLicenses.get(license) || license);
+    // "MIT OR ISC" and "0BSD" are "(MIT OR ISC) AND 0BSD" together.
+    return parts.length < 2 ? parts[0] || NOASSERTION : parts.map((part) => (/\s/.test(part) ? `(${part})` : part)).join(' AND ');
+}
+
 function buildRelationships(components, spdxIds) {
     const rels = [];
 
     for (const comp of components) {
-        if (comp.scope === 'required' || comp.scope === 'dev') {
+        if (['required', 'optional', 'dev'].includes(comp.scope)) {
             rels.push({
                 spdxElementId: 'SPDXRef-DOCUMENT',
                 relationshipType: 'DESCRIBES',
@@ -119,9 +132,23 @@ function buildRelationships(components, spdxIds) {
     return rels;
 }
 
-function sanitizeSpdxId(purl) {
+// "string_decoder" and "string-decoder" are the same once sanitized. The second gets a hash
+// of its text at the end.
+function uniqueIds(texts, toId) {
+    const ids  = new Map();
+    const used = new Set();
+    for (const text of new Set(texts)) {
+        let id = toId(text);
+        while (used.has(id)) id += `-${crypto.createHash('sha256').update(text).digest('hex').slice(0, 12)}`;
+        used.add(id);
+        ids.set(text, id);
+    }
+    return ids;
+}
+
+function sanitizeSpdxId(text) {
     // SPDX IDs: only letters, numbers, '.', '-'
-    return purl.replace(/[^a-zA-Z0-9.\-]/g, '-').replace(/-+/g, '-').slice(0, 128);
+    return text.replace(/[^a-zA-Z0-9.\-]/g, '-').replace(/-+/g, '-').slice(0, 128);
 }
 
 function deduplicateComponents(components) {

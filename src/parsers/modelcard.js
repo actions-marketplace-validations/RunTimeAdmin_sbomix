@@ -12,8 +12,12 @@
  * Pure and offline-testable: takes README text, returns structured considerations.
  */
 
+const { text } = require('../component');
+
 const MAX_ITEMS      = 8;     // cap items per category
 const MAX_ITEM_CHARS = 300;   // trim long bullets
+const MAX_LINE_CHARS = 2000;  // read of one bullet or paragraph
+const MAX_CARD_CHARS = 500_000;
 
 // Section-header keyword → considerations bucket. Order matters: a "Bias, Risks
 // and Limitations" header should classify as ethical (the bias signal), so the
@@ -36,10 +40,10 @@ function splitSections(md) {
     const sections = [];
     let cur = null;
     for (const line of lines) {
-        const h = /^#{1,4}\s+(.+?)\s*#*\s*$/.exec(line);
+        const h = /^#{1,4}\s+(\S[^]*)$/.exec(line);
         if (h) {
             if (cur) sections.push(cur);
-            cur = { title: h[1].trim(), body: [] };
+            cur = { title: h[1].slice(0, MAX_ITEM_CHARS).trim().replace(/#+$/, '').trim(), body: [] };
         } else if (cur) {
             cur.body.push(line);
         }
@@ -49,8 +53,9 @@ function splitSections(md) {
 }
 
 // Inline-markdown cleanup for a single extracted line.
-function clean(text) {
-    return text
+function clean(line) {
+    return line
+        .slice(0, MAX_LINE_CHARS)
         .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')  // links → text
         .replace(/[*_`>#]/g, '')
         .replace(/\s+/g, ' ')
@@ -62,13 +67,14 @@ function clean(text) {
 function extractItems(body) {
     const bullets = [];
     for (const line of body.split(/\r?\n/)) {
-        const b = /^\s*(?:[-*+]|\d+\.)\s+(.+)$/.exec(line);
+        const b = /^\s*(?:[-*+]|\d+\.)\s+(\S.*)$/.exec(line);
         if (b) {
             const t = clean(b[1]);
             if (t) bullets.push(t);
+            if (bullets.length === MAX_ITEMS) break;
         }
     }
-    if (bullets.length) return bullets.slice(0, MAX_ITEMS);
+    if (bullets.length) return bullets;
 
     // No bullets — take the first non-empty paragraph, split into ≤2 sentences.
     const para = body.split(/\r?\n\r?\n/).map((p) => p.trim()).find(Boolean);
@@ -84,7 +90,7 @@ function extractItems(body) {
  */
 function parseModelCardMarkdown(md) {
     if (!md || typeof md !== 'string') return null;
-    const sections = splitSections(stripFrontmatter(md));
+    const sections = splitSections(stripFrontmatter(md.slice(0, MAX_CARD_CHARS)));
 
     const useCases = [];
     const limitations = [];
@@ -117,20 +123,13 @@ function parseModelCardMarkdown(md) {
  * `model-index` block (frontmatter / cardData). Provider-reported, not invented.
  */
 function metricsFromModelIndex(modelIndex) {
-    if (!Array.isArray(modelIndex)) return null;
+    const list = (value) => (Array.isArray(value) ? value : []);
     const metrics = [];
-    for (const entry of modelIndex) {
-        for (const res of (entry.results || [])) {
-            for (const m of (res.metrics || [])) {
-                if (m.type && m.value !== undefined) {
-                    metrics.push({
-                        type: String(m.name || m.type),
-                        value: String(m.value),
-                        ...(typeof m.value === 'number' && m.value <= 1
-                            ? { resolution: { type: 'normalized' } }
-                            : {}),
-                    });
-                }
+    for (const entry of list(modelIndex)) {
+        for (const res of list(entry?.results)) {
+            for (const m of list(res?.metrics)) {
+                const type = text(m?.type) && (text(m.name) || m.type);
+                if (type && m.value !== undefined && typeof m.value !== 'object') metrics.push({ type, value: String(m.value) });
             }
         }
     }
@@ -138,7 +137,7 @@ function metricsFromModelIndex(modelIndex) {
 }
 
 function pushUnique(arr, items) {
-    for (const it of items) if (!arr.includes(it)) arr.push(it);
+    for (const it of items) if (arr.length < MAX_ITEMS && !arr.includes(it)) arr.push(it);
 }
 
 module.exports = { parseModelCardMarkdown, metricsFromModelIndex, stripFrontmatter, splitSections };

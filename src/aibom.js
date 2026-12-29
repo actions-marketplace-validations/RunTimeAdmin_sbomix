@@ -30,6 +30,7 @@ const {
     scanEnvFilesForModels,
     AI_PYTHON_PACKAGES,
 } = require('./parsers/aimodel');
+const { text, names } = require('./component');
 const { detectAgenticContext } = require('./parsers/agentic');
 const { parseModelCardMarkdown, metricsFromModelIndex } = require('./parsers/modelcard');
 
@@ -202,8 +203,10 @@ const THREATS = {
 
 // ── HuggingFace Hub metadata fetch ───────────────────────────────────────────
 
+const HUB_ID = /^(?!\.+\/)[\w.-]+\/[\w.-]+$/;   // not a folder or a link
+
 async function fetchHFMeta(modelId, { timeout = 8000 } = {}) {
-    if (!modelId || !modelId.includes('/')) return null;
+    if (!HUB_ID.test(modelId)) return null;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeout);
     try {
@@ -213,18 +216,19 @@ async function fetchHFMeta(modelId, { timeout = 8000 } = {}) {
         });
         if (!res.ok) return null;
         const d = await res.json();
+        const baseModels = names(d.cardData?.base_model);
         return {
             modelId:      d.modelId || d.id || modelId,
-            sha:          d.sha          || null,
-            pipeline:     d.pipeline_tag || null,
-            license:      d.cardData?.license || null,
-            datasets:     d.cardData?.datasets || [],
-            baseModel:    d.cardData?.base_model || null,
+            sha:          text(d.sha),
+            pipeline:     text(d.pipeline_tag),
+            licenses:     names(d.cardData?.license),
+            datasets:     names(d.cardData?.datasets),
+            baseModel:    baseModels.length > 1 ? baseModels : baseModels[0] || null,
             tags:         d.tags || [],
             gated:        !!d.gated,
             disabled:     !!d.disabled,
             author:       modelId.split('/')[0],
-            lastModified: d.lastModified || null,
+            lastModified: text(d.lastModified),
             // Provider-reported benchmark metrics (CycloneDX quantitativeAnalysis)
             metrics:      metricsFromModelIndex(d.cardData?.['model-index']),
         };
@@ -238,7 +242,7 @@ async function fetchHFMeta(modelId, { timeout = 8000 } = {}) {
 // Fetch and parse a model's README.md model card → CycloneDX considerations.
 // Returns provider-authored governance text (use cases, limitations, ethics).
 async function fetchHFConsiderations(modelId, { timeout = 8000 } = {}) {
-    if (!modelId || !modelId.includes('/')) return null;
+    if (!HUB_ID.test(modelId)) return null;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeout);
     try {
@@ -309,7 +313,7 @@ function makeDatasetComponent(datasetId) {
 
 // Pillar 4: an MCP server the agent can call.
 function makeMCPComponent(server) {
-    const ver = (server.args.find(a => /@[\d]/.test(a)) || '').split('@').pop() || 'unpinned';
+    const ver = server.version || 'unpinned';
     return {
         type: 'application', name: `mcp:${server.name}`, version: ver,
         ecosystem: 'ai',
@@ -335,7 +339,10 @@ function makePromptComponent(prompt) {
         scope: 'required', licenses: [],
         hashes: prompt.sha256 ? [{ alg: 'SHA-256', content: prompt.sha256 }] : [],
         dependsOn: [], vulnerabilities: [],
-        aiMetadata: { role: 'prompt', localPath: prompt.path, sizeBytes: prompt.sizeBytes, snippet: prompt.snippet },
+        aiMetadata: {
+            role: 'prompt', localPath: prompt.path, sizeBytes: prompt.sizeBytes,
+            ...(prompt.snippet !== undefined && { snippet: prompt.snippet }),
+        },
     };
 }
 
@@ -430,7 +437,7 @@ function enrichWithHFMeta(comp, meta) {
         }
         comp.purl = comp.purl.replace(/@[^@]*$/, `@${comp.version}`);
     }
-    if (meta.license) comp.licenses = [meta.license];
+    if (meta.licenses.length) comp.licenses = meta.licenses;
     if (meta.pipeline) comp.modelCard.modelParameters.task      = meta.pipeline;
     if (meta.baseModel) comp.modelCard.modelParameters.baseModel = meta.baseModel;
     // Provider-reported benchmark metrics → CycloneDX quantitativeAnalysis
@@ -497,7 +504,7 @@ function detectAILocal(dir, pythonComponents = [], opts = {}) {
     const frameworksSeen = new Map(); // label → { meta, version } (dedup torch + torchvision → one PyTorch)
 
     for (const comp of pythonComponents) {
-        const meta = AI_PYTHON_PACKAGES[comp.name.toLowerCase()];
+        const meta = AI_PYTHON_PACKAGES[comp.name.toLowerCase().replace(/_/g, '-')];
         if (!meta) continue;
         if (meta.role === 'api-sdk') {
             apiPackages.push({ ...meta, name: comp.name, version: comp.version });
@@ -604,7 +611,7 @@ function detectAILocal(dir, pythonComponents = [], opts = {}) {
     }
 
     // ── 4g. Agentic & operational context (Pillar 4) ─────────────────────────
-    const agentic = detectAgenticContext(dir);
+    const agentic = detectAgenticContext(dir, { promptSnippets: opts.promptSnippets === true });
     for (const server of agentic.mcpServers) {
         components.push(makeMCPComponent(server));
         const a = server.authority;
@@ -633,6 +640,16 @@ function detectAILocal(dir, pythonComponents = [], opts = {}) {
     components.push(...datasetComps);
 
     const allComponents = [...components, ...frameworkComponents];
+
+    // Paths in the reports start at the project folder
+    const inProject = (file) => path.relative(dir, file).split(path.sep).join('/');
+    for (const { aiMetadata } of allComponents) {
+        for (const key of ['sourceFile', 'localPath', 'referencedIn']) {
+            if (aiMetadata?.[key]) aiMetadata[key] = inProject(aiMetadata[key]);
+        }
+    }
+    for (const server of agentic.mcpServers) server.sourceFile = inProject(server.sourceFile);
+    for (const prompt of agentic.prompts)    prompt.path       = inProject(prompt.path);
 
     // Build the list of Hub-resolvable targets for the async enrichment phase
     const enrichTargets = [
@@ -687,16 +704,14 @@ async function enrichAIComponents(enrichTargets = [], opts = {}) {
             extraThreats.push(threat(THREATS.NO_PROVENANCE, modelId));
         } else {
             enrichWithHFMeta(comp, meta);
-            if (meta.license && RESTRICTED_LICENSES.has(meta.license.toLowerCase())) {
+            const restricted = meta.licenses.find((l) => RESTRICTED_LICENSES.has(l.toLowerCase()));
+            if (restricted) {
                 extraThreats.push(threat(THREATS.RESTRICTED_LICENSE, comp.name,
-                    { description: `${THREATS.RESTRICTED_LICENSE.description} (${meta.license})` }));
+                    { description: `${THREATS.RESTRICTED_LICENSE.description} (${restricted})` }));
             }
             // Datasets reported by the Hub become standalone components (deduped
             // by purl in finalize) so the modelCard's bom-ref reference resolves.
-            for (const ds of (meta.datasets || [])) {
-                const id = typeof ds === 'string' ? ds : ds?.name;
-                if (id) extraComponents.push(makeDatasetComponent(id));
-            }
+            for (const id of meta.datasets) extraComponents.push(makeDatasetComponent(id));
         }
         // Provider-authored considerations (use cases, limitations, ethics)
         if (considerations?.considerations) {

@@ -1,14 +1,17 @@
 'use strict';
 
+const crypto  = require('crypto');
 const express = require('express');
 const db      = require('../db');
-const { sendEmail } = require('../services/emailService');
+const { sendEmail, esc } = require('../services/emailService');
 const { loginLimiter, authLimiter } = require('../middleware/rateLimits');
 const {
-    createLoginToken, validateLoginToken,
+    createLoginToken, peekLoginToken, validateLoginToken,
     createSession, deleteSession,
     sessionCookieHeader, clearCookieHeader,
 } = require('../services/sessionService');
+const { confirmMatches } = require('../services/confirmCookie');
+const { setCookie } = require('../services/cookies');
 
 const router = express.Router();
 
@@ -25,7 +28,10 @@ router.post('/api/v1/login', loginLimiter, async (req, res) => {
             'SELECT id FROM organizations WHERE email = $1',
             [email]
         );
-        if (!rows.length) return res.json(ok);
+        // Before the writes and the mail: only a registered address has them, so
+        // waiting for them would show which kind it is.
+        res.json(ok);
+        if (!rows.length) return;
 
         const token    = await createLoginToken(rows[0].id);
         const appUrl   = process.env.APP_URL || 'https://api.sbomix.com';
@@ -44,40 +50,80 @@ router.post('/api/v1/login', loginLimiter, async (req, res) => {
   <p style="color:#484f58;font-size:11px;margin-top:8px">Link: ${loginUrl}</p>
 </div>`,
         });
-
-        res.json(ok);
     } catch (err) {
         console.error('[session/login]', err.message);
-        res.status(500).json({ error: 'Internal server error' });
+        if (!res.headersSent) res.status(500).json({ error: 'Internal server error' });
     }
 });
 
-// GET /auth?token=... — validate magic link, create session, redirect to dashboard
+// A magic link only shows a confirm page; signing in needs the click (S-10).
+// Otherwise anyone could send a victim their own link and sign them into the
+// sender's org, where the CI keys the victim then creates would report.
+// services/confirmCookie.js stops another site from posting the form.
+const CONFIRM_COOKIE = 'sbomix_login';
+
+function validToken(token) {
+    return typeof token === 'string' && /^[0-9a-f]{40}$/.test(token);
+}
+
+// GET /auth?token=... — confirm page; does not use the token
 router.get('/auth', authLimiter, async (req, res) => {
     const { token } = req.query;
-    if (!token || typeof token !== 'string' || token.length > 100) {
-        return res.redirect('/login?error=invalid');
-    }
+    if (!validToken(token)) return res.redirect('/login?error=invalid');
     try {
-        const orgId = await validateLoginToken(token);
-        if (!orgId) return res.redirect('/login?error=expired');
+        const found = await peekLoginToken(token);
+        if (!found) return res.redirect('/login?error=expired');
 
-        const sessionToken = await createSession(orgId);
-        res.setHeader('Set-Cookie', sessionCookieHeader(sessionToken));
+        const nonce = crypto.randomBytes(16).toString('hex');
+        res.setHeader('Set-Cookie', setCookie(CONFIRM_COOKIE, nonce, 15 * 60));
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
         res.setHeader('Referrer-Policy', 'no-referrer');
-        // Serve a micro-page that strips the ?token= from the URL via
-        // history.replaceState so the token never appears in the browser
-        // Referer header or nginx logs for subsequent requests.
-        res.send(
-            '<!DOCTYPE html><html><head><meta charset="utf-8">' +
-            '<script>history.replaceState(null,"","/auth");' +
-            'window.location.replace("/dashboard");</script>' +
-            '</head><body></body></html>'
-        );
+        res.setHeader('Cache-Control', 'no-store');
+        // replaceState takes the token out of the address bar and history.
+        res.send(`<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sign in to SBOMix</title>
+<script src="/js/auth.js"></script>
+<style>
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#0d1117;color:#e6edf3;margin:0;padding:64px 20px}
+main{max-width:420px;margin:0 auto}
+h1{font-size:22px;margin:0 0 12px}
+p{color:#8b949e;line-height:1.5;margin:0 0 16px}
+strong{color:#e6edf3}
+button{background:#238636;color:#fff;border:0;border-radius:6px;padding:12px 24px;font-size:15px;font-weight:600;cursor:pointer}
+button:focus-visible{outline:2px solid #58a6ff;outline-offset:2px}
+</style></head><body><main>
+<h1>Sign in to SBOMix</h1>
+<p>This link signs you in to the <strong>${esc(found.org_name)}</strong> account.</p>
+<p>Continue only if you asked for this link. If someone sent it to you, close this page.</p>
+<form method="post" action="/auth">
+<input type="hidden" name="token" value="${token}">
+<input type="hidden" name="confirm" value="${nonce}">
+<button type="submit">Sign in</button>
+</form>
+</main></body></html>`);
     } catch (err) {
         console.error('[session/auth]', err.message);
         res.redirect('/login?error=server');
+    }
+});
+
+// POST /auth — the confirm page's button: use the token, start the session
+router.post('/auth', authLimiter, express.urlencoded({ extended: false, limit: '1kb' }), async (req, res) => {
+    const { token } = req.body || {};
+    if (!validToken(token) || !confirmMatches(req, CONFIRM_COOKIE)) {
+        return res.redirect(303, '/login?error=invalid');
+    }
+    try {
+        const orgId = await validateLoginToken(token);
+        if (!orgId) return res.redirect(303, '/login?error=expired');
+
+        const sessionToken = await createSession(orgId);
+        res.setHeader('Set-Cookie', [sessionCookieHeader(sessionToken), setCookie(CONFIRM_COOKIE, '', 0)]);
+        res.redirect(303, '/dashboard');
+    } catch (err) {
+        console.error('[session/auth]', err.message);
+        res.redirect(303, '/login?error=server');
     }
 });
 

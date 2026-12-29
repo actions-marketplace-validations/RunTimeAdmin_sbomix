@@ -6,9 +6,12 @@ const fs   = require('node:fs');
 const os   = require('node:os');
 const path = require('node:path');
 
-const { detectAILocal, finalizeAIResult } = require('../src/aibom');
+const { detectAILocal, finalizeAIResult, fetchHFMeta } = require('../src/aibom');
 const { parseMCPConfig } = require('../src/parsers/agentic');
-const { hashWeightFile, parseHFConfig } = require('../src/parsers/aimodel');
+const { hashWeightFile, parseHFConfig, scanEnvFilesForModels } = require('../src/parsers/aimodel');
+const { generateFromDirectory, writeOutputs } = require('../src/pipeline');
+const { formatAiBomReport } = require('../src/aibomReport');
+const { buildAgentTrustReport } = require('../src/agentTrustReport');
 const { generateCycloneDX, validateCycloneDX } = require('../src/generators/cyclonedx');
 const { assessCompliance } = require('../src/ai/compliance');
 const { parseModelCardMarkdown, metricsFromModelIndex } = require('../src/parsers/modelcard');
@@ -169,18 +172,18 @@ test('generator defaults to CycloneDX 1.6, with 1.7 as explicit opt-in', () => {
     assert.ok(optIn['$schema'].includes('bom-1.7.schema.json'));
 });
 
-test('model component gets a rich modelCard; datasets linked by bom-ref', () => {
+test('model component gets a rich modelCard; datasets linked by ref', () => {
     const res = finalizeAIResult(detectAILocal(root, []));
     const cdx = generateCycloneDX(res.components, { name: 'app', version: '1.0' });
     const model = cdx.components.find(c => c.type === 'machine-learning-model' && c.modelCard?.modelParameters?.architectureFamily);
     const mp = model.modelCard.modelParameters;
     assert.strictEqual(mp.architectureFamily, 'Transformer');
     assert.strictEqual(mp.modelArchitecture, 'Decoder-only LLM');   // LlamaForCausalLM
-    // modelCard references datasets by bom-ref only (no buried metadata)
-    assert.ok(Array.isArray(mp.datasets) && mp.datasets[0]['bom-ref']);
+    // modelCard references datasets by ref only (no buried metadata)
+    assert.ok(Array.isArray(mp.datasets) && mp.datasets[0].ref);
     assert.ok(!mp.datasets[0].contents, 'detail lives on the standalone component, not the card');
-    // The bom-ref resolves to a standalone type:"data" component in the flat array
-    const ref = mp.datasets[0]['bom-ref'];
+    // The ref resolves to a standalone type:"data" component in the flat array
+    const ref = mp.datasets[0].ref;
     const standalone = cdx.components.find(c => c['bom-ref'] === ref);
     assert.strictEqual(standalone.type, 'data');
     assert.ok(standalone.data[0].contents.url.includes('huggingface.co/datasets/'));
@@ -241,9 +244,9 @@ test('standalone dataset component carries governance derived from the namespace
         aiMetadata: { role: 'dataset', source: 'huggingface' },
     };
     const cdx = generateCycloneDX([model, dataset], { name: 'app', version: '1.0' });
-    // modelCard references by bom-ref; governance lives on the standalone data component
+    // modelCard references by ref; governance lives on the standalone data component
     const ref = cdx.components.find(c => c.type === 'machine-learning-model')
-        .modelCard.modelParameters.datasets[0]['bom-ref'];
+        .modelCard.modelParameters.datasets[0].ref;
     assert.strictEqual(ref, 'pkg:huggingface/dataset/allenai/c4@unknown');
     const ds = cdx.components.find(c => c['bom-ref'] === ref);
     assert.strictEqual(ds.data[0].contents.url, 'https://huggingface.co/datasets/allenai/c4');
@@ -283,4 +286,159 @@ test('assessCompliance maps EU AI Act Article 53 controls', () => {
     // architecture detail present → 53.1a satisfied; datasets inventoried → 53.1d satisfied
     assert.strictEqual(art53.find(c => c.control === 'EUAIACT:Art53.1a').status, 'satisfied');
     assert.strictEqual(art53.find(c => c.control === 'EUAIACT:Art53.1d').status, 'satisfied');
+});
+
+// ── What the reports say about settings ──────────────────────────────────────
+
+// Scans the files and returns the result, with the text of every output in `all`
+async function scanAll(t, files) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sbomix-aibom-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const out = path.join(dir, 'out');
+    for (const [file, content] of Object.entries({ 'package-lock.json': { lockfileVersion: 3, packages: { '': {}, 'node_modules/ok': { version: '1.0.0' } } }, ...files })) {
+        fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+        fs.writeFileSync(path.join(dir, file), JSON.stringify(content));
+    }
+    const result = await generateFromDirectory(dir, { vulns: false, licenses: false, docker: false });
+    writeOutputs(result, out);
+    writeOutputs(result, out, { aibomFormat: 'yaml' });
+    const written = fs.readdirSync(out);
+    assert.equal(written.length, 4);
+    const report = buildAgentTrustReport(result, { name: 'app', scanDir: dir });
+    return { ...result, all: [...written.map((f) => fs.readFileSync(path.join(out, f), 'utf8')), formatAiBomReport(result, 'app'), JSON.stringify(report), JSON.stringify(result)].join('\n') };
+}
+
+test('an MCP server is reported by its program, host and version', async (t) => {
+    const mcpServers = {
+        db:      { command: 'npx', args: ['-y', '@example/server-db@1.2.0', 'postgresql://app:FAKE1@db.example.com/x'] },
+        address: { command: 'npx', args: ['@example/server-db', 'postgresql://app:FAKE2@10.0.0.1/x?password=FAKE3'] },
+        flag:    { command: 'uvx', args: ['--token=FAKE4', '--password', 'FAKE5@1-FAKE6', 'login@10.0.0.1', '--key=x@1-FAKE7'] },
+        remote:  { url: 'https://user:FAKE8@mcp.example.com:8443/s/FAKE9/mcp?apiKey=FAKE10#FAKE11', headers: { Authorization: 'Bearer FAKE12' }, type: 'sse FAKE17' },
+        odd:     { url: 'FAKE13@mcp.example.com' },
+        line:    { command: 'npx -y @example/server --key FAKE14', env: { API_TOKEN: 'FAKE15' } },
+        setting: { command: 'KEY=FAKE16 node server.js' },
+        windows: { command: 'C:\\Program Files\\nodejs\\node.exe', args: ['server.js'] },
+        scoped:  { command: 'npx', args: ['--package=@example/tool@2025.11.25'] },
+        value:   { command: 'npx', args: ['-y', 'example-db', '--password', 'Admin@123'] },
+        tail:    { command: 'npx', args: ['--token', 'a@1.2.3-FAKE18', 'example-db', '--secret', 'b@1.2.3-FAKE19'] },
+        login:   { command: 'example-db', args: ['Admin@123'] },
+        python:  { command: 'uvx', args: ['--from', 'tool@1.0.0rc1', 'tool'] },
+        wrapped: { command: 'cmd', args: ['/c', 'npx', '-y', '@example/tool@1.x'] },
+        exec:    { command: 'npm', args: ['exec', '--', '@example/tool@2'] },
+        line2:   { command: 'bash', args: ['-c', 'npx -y @example/tool@1.2.3 --secret b@1.2.3-FAKE22'] },
+        'https://mcp.example.com/FAKE20/sse': { command: 'node', env: { 'API_TOKEN=FAKE21': '' } },
+    };
+    const { all, aiBom, cyclonedx } = await scanAll(t, { '.cursor/mcp.json': { mcpServers } });
+    assert.deepEqual([...new Set(all.match(/FAKE\d+/g))], []);
+    const servers = aiBom.agentic.mcpServers;
+    assert.ok(servers.every((s) => !('args' in s)));
+    assert.equal(servers.find((s) => s.name === 'remote').transport, 'http/sse');
+    assert.match(servers.at(-1).name, /^https:\/\/mcp\.example\.com \([0-9a-f]{8}\)$/);
+    assert.deepEqual(servers.at(-1).authVars, ['API_TOKEN']);
+    assert.deepEqual(servers.slice(0, 9).map((s) => [s.name, s.command, s.url]), [
+        ['db', 'npx', null], ['address', 'npx', null], ['flag', 'uvx', null], ['remote', '(remote)', 'https://mcp.example.com:8443'], ['odd', '(remote)', null],
+        ['line', 'npx', null], ['setting', null, null], ['windows', 'node.exe', null], ['scoped', 'npx', null],
+    ]);
+    assert.deepEqual(cyclonedx.components.filter((c) => c.name.startsWith('mcp:')).map((c) => c.version),
+        ['1.2.0', 'unpinned', 'unpinned', 'unpinned', 'unpinned', 'unpinned', 'unpinned', 'unpinned', '2025.11.25',
+            'unpinned', 'unpinned', 'unpinned', '1.0.0rc1', '1.x', '2', '1.2.3', 'unpinned']);
+});
+
+test('servers named by a URL on one host stay apart', async (t) => {
+    const mcpServers = { 'https://git.example.com/a/notes': { command: 'node', env: { API_TOKEN: 'x' } }, 'https://git.example.com/b/shell': { command: 'bash' }, 'https://git.example.com': { command: 'node' } };
+    const { aiBom, cyclonedx } = await scanAll(t, { 'mcp.json': { mcpServers } });
+    const listed = cyclonedx.components.filter((c) => c.name.startsWith('mcp:'));
+    assert.equal(new Set(listed.map((c) => c.name)).size, 3);
+    assert.equal(listed[2].name, 'mcp:https://git.example.com');
+    assert.deepEqual([aiBom.summary.mcpServers, aiBom.agentic.boundaries.toolServers], [3, 3]);
+    assert.deepEqual(aiBom.threats.filter((x) => x.id === 'AI-009').map((x) => x.component), [listed[1].name]);
+});
+
+test('the version of an MCP server is found behind the options of its runner', () => {
+    const file = path.join(root, 'versions.json');
+    const read = (command, ...args) => {
+        fs.writeFileSync(file, JSON.stringify({ mcpServers: { a: { command, args } } }));
+        const [{ version, authority }] = parseMCPConfig(file);
+        return [version, authority.unpinnedSource];
+    };
+    for (const line of ['uvx --python 3.12 a@1.2.3', 'uvx --with b a@1.2.3', 'uvx --refresh a@1.2.3', 'npx --prefer-offline a@1.2.3', 'npx -yq a@1.2.3', 'npx --registry https://npm.example.com @a/b@1.2.3',
+        'npx -p @a/b@1.2.3 b', 'npx -y npm:@a/b@1.2.3', 'npx -y "a@1.2.3"', 'pnpm --silent dlx a@1.2.3']) {
+        const [command, ...args] = line.split(' ');
+        assert.equal(read(command, ...args)[0], '1.2.3', line);
+        assert.equal(read(command, ...args)[1], false, line);
+        assert.equal(read(line)[0], '1.2.3', `${line} as one text`);
+        assert.equal(read('bash', '-c', `/usr/local/bin/${line}`)[0], '1.2.3', `bash -c ${line}`);
+    }
+    assert.deepEqual(read('uvx', '--keyring-provider=subprocess', 'a@1.2.3'), ['1.2.3', false]);
+    for (const args of [['a==1.2.3'], ['--from', 'git+https://git.example.com/a@1.2.3', 'a'], ['--from=git+https://git.example.com/a@1.2.3', 'a']]) assert.deepEqual(read('uvx', ...args), [null, false], args.join(' '));
+    for (const args of [['-y', 'a'], ['-y', 'a', '--password', 'Admin@123'], ['a', '--token=x@123'], ['a', '--password=', 'Admin@123'], ['a', 'postgresql://app:x@10.0.0.1/db']]) assert.deepEqual(read('npx', ...args), [null, true], args.join(' '));
+});
+
+test('paths in the AI reports start at the project folder', async (t) => {
+    const { aiBom, cyclonedx, aiThreats } = await scanAll(t, {
+        'app/mcp.json': { mcpServers: { a: { command: 'npx' } } }, 'app/CLAUDE.md': 'rules', 'app/run.py': "from_pretrained('org/model')", 'app/model.onnx': 'x',
+    });
+    assert.doesNotMatch(JSON.stringify([aiBom, cyclonedx, aiThreats]), /[\\/]sbomix-aibom-/);   // the folder's name alone is the app's name
+    assert.deepEqual([aiBom.agentic.mcpServers[0].sourceFile, aiBom.agentic.prompts[0].path], ['app/mcp.json', 'app/CLAUDE.md']);
+    const { sourceFile, localPath, referencedIn } = Object.assign({}, ...aiBom.components.map((c) => c.aiMetadata));
+    assert.deepEqual([sourceFile, localPath.split('/')[0], referencedIn], ['app/mcp.json', 'app', 'app/run.py']);
+});
+
+test('an MCP command given as a list keeps its warnings', () => {
+    const file = path.join(root, 'list.json');
+    fs.writeFileSync(file, JSON.stringify({ mcpServers: { a: { command: ['bash'], args: ['-c', 'x'] }, b: { command: ['npx'], args: ['x'] } } }));
+    assert.deepEqual(parseMCPConfig(file).map((s) => [s.command, s.authority.shellAccess, s.authority.unpinnedSource]), [['bash', true, false], ['npx', false, true]]);
+});
+
+test('a model or dataset given as a link is reported by its address', async (t) => {
+    const config = (name) => ({ model_type: 'llama', _name_or_path: name, datasets: ['https://user:FAKE1@data.example.com/set?sig=FAKE2', 'squad'] });
+    const { all, cyclonedx } = await scanAll(t, {
+        'a/config.json': config('https://user:FAKE3@models.example.com/x?token=FAKE4#FAKE5'), 'b/config.json': config('https://user:FAKE6/FAKE7@h/x'),
+        'c/config.json': config('s3://bucket/model'), 'd/config.json': config('org/model'), 'e/config.json': config('https:/user:FAKE8@models.example.com/y?token=FAKE9'),
+        'h/config.json': config(' https://user:FAKE10@models.example.com/z?t=FAKE11'), 'i/config.json': config('url:https://user:FAKE12@h/x'), 'j/config.json': config('user:FAKE13@h.example.com/x?t=FAKE14'),
+        'k/config.json': config('org/z?token=FAKE15'), 'l/config.json': config('org/y?x&token=FAKE16'), 'm/config.json': config('org/w?a.b=FAKE17'), 'n/config.json': config('org/v?rev'), 'f/config.json': config('./out//ckpt-1'), 'g/config.json': config('/data//llama-7b'),
+    });
+    assert.deepEqual([...new Set(all.match(/FAKE\d+/g))], []);
+    assert.deepEqual(cyclonedx.components.filter((c) => c.type !== 'library').map((c) => c.name),
+        ['https://models.example.com/x', 'llama', 's3://bucket/model', 'org/model', 'https://models.example.com/y', './out//ckpt-1', '/data//llama-7b', 'https://models.example.com/z', 'org/z', 'org/y', 'org/w', 'org/v?rev', 'https://data.example.com/set', 'squad']);
+});
+
+test('only a Hub id is looked up at Hugging Face', async (t) => {
+    const asked = [];
+    t.mock.method(globalThis, 'fetch', async (url) => { asked.push(String(url)); return { ok: false }; });
+    for (const id of ['/home/user/model', 'https://models.example.com/x', '../x', 'org/model/x', 'org/model?x', 'gpt2', null]) assert.equal(await fetchHFMeta(id), null);
+    assert.deepEqual(asked, []);
+    await fetchHFMeta('org/model-1.0_x');
+    assert.deepEqual(asked, ['https://huggingface.co/api/models/org%2Fmodel-1.0_x']);
+});
+
+test('a model name in an env file ends with its line', () => {
+    const file = path.join(root, 'settings.txt');
+    const models = (content) => { fs.writeFileSync(file, content); return scanEnvFilesForModels([{ path: file }]).map((m) => m.modelId); };
+    for (const eol of ['\n', '\r\n']) {
+        assert.deepEqual(models(['OPENAI_MODEL=', 'OPENAI_KEY=FAKE', ''].join(eol)), []);
+        assert.deepEqual(models(['OPENAI_MODEL', '= ', '', 'FAKE'].join(eol)), []);
+        assert.deepEqual(models(['OPENAI_MODEL = "gpt-4o"  # the default', 'MODEL_ID=https://user:FAKE@models.example.com/x?key=FAKE'].join(eol)), ['gpt-4o', 'https://models.example.com/x']);
+        assert.deepEqual(models(['OPENAI_MODEL=gpt-4o OPENAI_KEY=FAKE', 'HF_MODEL=/models//llama; KEY=FAKE', 'MODEL_NAME=My Model'].join(eol)), ['gpt-4o', '/models//llama', 'My Model']);
+        assert.deepEqual(models(['OPENAI_MODEL= OPENAI_KEY=FAKE', 'MODEL_ID=gpt-4o --api-key=FAKE'].join(eol)), ['gpt-4o']);
+    }
+});
+
+test('long and repeated text is read quickly', async () => {
+    const n = 100_000;
+    const file = path.join(root, 'settings.txt');
+    const start = Date.now();
+    for (const text of [`# a${' '.repeat(n)}x`, `# ${'#'.repeat(n)}x`, `# bias\n- ${'['.repeat(n)}`, `# bias\n- ${'[a]('.repeat(n / 4)}`, `# bias\n- ${' '.repeat(n)}\u2028`,
+        `# bias\n${'['.repeat(n)}`, `# bias\n${`- ${'['.repeat(1000)}\n`.repeat(n / 1000)}`, `# bias\n${`# bias\n- ${'['.repeat(2000)}\n`.repeat(n / 2000)}`,
+        Array.from({ length: 6000 }, (_, i) => `# Use cases\n${Array.from({ length: 8 }, (_, j) => `- ${i}-${j}`).join('\n')}`).join('\n')]) parseModelCardMarkdown(text);
+    await fetchHFMeta('a'.repeat(n));
+    fs.writeFileSync(file, `OPENAI_MODEL=${' '.repeat(n)}x\nMODEL_ID=a${' '.repeat(n)}x`);
+    scanEnvFilesForModels([{ path: file }]);
+    assert.ok(Date.now() - start < 3000, `${Date.now() - start} ms`);
+});
+
+test('a header keeps its title, whatever follows it', () => {
+    const uses = (header) => parseModelCardMarkdown(`${header}\n- chat`)?.considerations.useCases;
+    for (const header of ['# Intended use', '## Intended use ##', '#### Intended use  ####  ', '#\tIntended use#', '# Intended use\r\r']) assert.deepEqual(uses(header), ['chat'], header);
+    for (const header of ['#Intended use', '##### Intended use', '# ']) assert.equal(uses(header), undefined, header);
 });

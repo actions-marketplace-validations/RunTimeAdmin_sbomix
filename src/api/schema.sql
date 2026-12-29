@@ -36,7 +36,8 @@ CREATE TABLE api_keys (
     scopes       TEXT[]      NOT NULL DEFAULT '{sbom:ingest,sbom:read}',
     created_at   TIMESTAMPTZ DEFAULT NOW(),
     last_used_at TIMESTAMPTZ,
-    revoked_at   TIMESTAMPTZ
+    revoked_at   TIMESTAMPTZ,
+    expires_at   TIMESTAMPTZ  -- NULL: never expires. New keys default to 365 days (keysRepo).
 );
 
 -- ── Applications ──────────────────────────────────────────────────────────────
@@ -76,6 +77,8 @@ CREATE TABLE sboms (
 );
 
 -- ── Components (normalised per org, deduplicated by purl) ─────────────────────
+-- An org's own package can have the name and version of a public one. It has a row of its
+-- own (is_own), so it never shows the vulnerabilities of the public package. See migrate_012.
 CREATE TABLE components (
     id         UUID    PRIMARY KEY DEFAULT gen_random_uuid(),
     org_id     UUID    NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
@@ -84,7 +87,8 @@ CREATE TABLE components (
     version    TEXT    NOT NULL,
     ecosystem  TEXT    NOT NULL,
     license    TEXT,
-    UNIQUE (org_id, purl)
+    is_own     BOOLEAN NOT NULL DEFAULT FALSE,
+    UNIQUE (org_id, purl, is_own)
 );
 
 -- ── SBOM ↔ Component (many-to-many) ──────────────────────────────────────────
@@ -227,6 +231,7 @@ CREATE INDEX idx_scan_jobs_stale_locks ON scan_jobs(status, locked_at) WHERE sta
 -- ── Email verifications ───────────────────────────────────────────────────────
 -- Holds pending registrations until the user clicks the link.
 -- Unique on email so re-registrations overwrite the stale token.
+-- token holds the HMAC-SHA256 (HMAC_SECRET) of the emailed token, not the token.
 CREATE TABLE email_verifications (
     id         UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
     email      TEXT        NOT NULL UNIQUE,
@@ -259,3 +264,12 @@ CREATE TABLE dashboard_sessions (
 );
 CREATE INDEX idx_sessions_hash ON dashboard_sessions(token_hash);
 CREATE INDEX idx_sessions_org  ON dashboard_sessions(org_id);
+
+-- ── Stripe webhook events already handled ────────────────────────────────────
+-- Stripe delivers each event at least once. The webhook claims event_id inside
+-- the transaction that applies the event, so a redelivery is skipped.
+CREATE TABLE stripe_events (
+    event_id     TEXT        PRIMARY KEY,
+    event_type   TEXT        NOT NULL,
+    processed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

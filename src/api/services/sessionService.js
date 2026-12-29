@@ -2,40 +2,22 @@
 
 const crypto = require('crypto');
 const db     = require('../db');
+const { setCookie, readCookie } = require('./cookies');
 
 const SESSION_TTL_MS   = 24 * 60 * 60 * 1000; // 24h
 const LOGIN_TOKEN_TTL_MS =      15 * 60 * 1000; // 15min
+const SESSION_COOKIE   = 'sbomix_session';
 
 function hmac(token) {
     return crypto.createHmac('sha256', process.env.HMAC_SECRET).update(token).digest('hex');
 }
 
-function parseCookie(cookieHeader, name) {
-    if (!cookieHeader) return null;
-    for (const part of cookieHeader.split(';')) {
-        const eqIdx = part.indexOf('=');
-        if (eqIdx < 0) continue;
-        if (part.slice(0, eqIdx).trim() === name) {
-            return part.slice(eqIdx + 1).trim() || null;
-        }
-    }
-    return null;
-}
-
 function sessionCookieHeader(token) {
-    const secure = process.env.NODE_ENV !== 'development';
-    return [
-        `sbomix_session=${token}`,
-        'HttpOnly',
-        secure ? 'Secure' : null,
-        'SameSite=Strict',
-        `Max-Age=${SESSION_TTL_MS / 1000}`,
-        'Path=/',
-    ].filter(Boolean).join('; ');
+    return setCookie(SESSION_COOKIE, token, SESSION_TTL_MS / 1000);
 }
 
 function clearCookieHeader() {
-    return 'sbomix_session=; HttpOnly; SameSite=Strict; Max-Age=0; Path=/';
+    return setCookie(SESSION_COOKIE, '', 0);
 }
 
 async function createLoginToken(orgId) {
@@ -52,6 +34,17 @@ async function createLoginToken(orgId) {
         [orgId, hmac(token), expiresAt]
     );
     return token;
+}
+
+// Looks a login token up without using it, for the confirm page.
+async function peekLoginToken(token) {
+    const { rows } = await db.query(
+        `SELECT o.name AS org_name FROM login_tokens t
+         JOIN organizations o ON o.id = t.org_id
+         WHERE t.token_hash = $1 AND t.expires_at > NOW()`,
+        [hmac(token)]
+    );
+    return rows[0] || null;
 }
 
 async function validateLoginToken(token) {
@@ -77,7 +70,7 @@ async function createSession(orgId) {
 }
 
 async function validateSession(cookieHeader) {
-    const token = parseCookie(cookieHeader, 'sbomix_session');
+    const token = readCookie(cookieHeader, SESSION_COOKIE);
     if (!token) return null;
     const { rows } = await db.query(
         `SELECT org_id FROM dashboard_sessions
@@ -90,7 +83,7 @@ async function validateSession(cookieHeader) {
 // Validate the session cookie and return the org row in a single round trip.
 // Used by the auth middleware so the hot dashboard path does one query, not two.
 async function validateSessionWithOrg(cookieHeader) {
-    const token = parseCookie(cookieHeader, 'sbomix_session');
+    const token = readCookie(cookieHeader, SESSION_COOKIE);
     if (!token) return null;
     const { rows } = await db.query(
         `SELECT o.id, o.name
@@ -103,7 +96,7 @@ async function validateSessionWithOrg(cookieHeader) {
 }
 
 async function deleteSession(cookieHeader) {
-    const token = parseCookie(cookieHeader, 'sbomix_session');
+    const token = readCookie(cookieHeader, SESSION_COOKIE);
     if (!token) return;
     await db.query(
         'DELETE FROM dashboard_sessions WHERE token_hash = $1',
@@ -135,10 +128,10 @@ function startSessionCleanup() {
 }
 
 module.exports = {
-    parseCookie,
     sessionCookieHeader,
     clearCookieHeader,
     createLoginToken,
+    peekLoginToken,
     validateLoginToken,
     createSession,
     validateSession,

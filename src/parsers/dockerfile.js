@@ -19,6 +19,7 @@ function parseDockerfile(filePath) {
     let hasUser = false;
     let hasHealthcheck = false;
     let fromCount = 0;
+    const stages = new Set();   // names of the build stages so far, lower case
 
     for (let i = 0; i < lines.length; i++) {
         const line = lines[i].trim();
@@ -29,11 +30,14 @@ function parseDockerfile(filePath) {
         if (/^FROM\s+/i.test(line)) {
             fromCount++;
             // FROM [--platform=...] <image>[:tag][@digest] [AS name]
-            const m = line.match(/^FROM\s+(?:--\S+\s+)*(\S+)/i);
+            const m = line.match(/^FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?/i);
             if (m) {
                 const imageRef = m[1];
-                if (imageRef.toLowerCase() !== 'scratch') {
-                    const parsed = parseImageRef(imageRef);
+                // FROM <earlier stage> continues that stage; it is not an image to pull.
+                const isStage = stages.has(imageRef.toLowerCase());
+                if (m[2]) stages.add(m[2].toLowerCase());
+                const parsed = parseImageRef(imageRef);
+                if (!isStage && imageRef.toLowerCase() !== 'scratch' && parsed.name) {   // Docker refuses "FROM :18"
                     baseImages.push(parsed);
 
                     if (!parsed.tag && !parsed.digest) {

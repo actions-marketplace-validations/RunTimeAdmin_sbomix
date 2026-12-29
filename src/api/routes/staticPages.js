@@ -19,10 +19,22 @@ const DASHBOARD_CSP =
     "connect-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; " +
     "frame-src 'none'; base-uri 'none'; form-action 'self'";
 
+// The session cookie is SameSite=Strict, so a browser leaves it out when another
+// site opens the dashboard: Stripe after a payment or Manage billing, or a link in
+// webmail. This page opens it again from our own origin, which sends the cookie.
+// That second request is same-origin, so with no session it goes to /login. The
+// link is for a browser where the script did not load.
+const DASHBOARD_RETURN = '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>SBOMix Dashboard</title>' +
+    '<script src="/js/dashboard-return.js"></script></head><body><a href="/dashboard">Open the dashboard</a></body></html>';
+
 router.get('/dashboard', async (req, res) => {
     try {
         const orgId = await validateSession(req.headers.cookie);
-        if (!orgId) return res.redirect('/login');
+        if (!orgId) {
+            if (req.headers['sec-fetch-site'] !== 'cross-site') return res.redirect('/login');
+            res.setHeader('Cache-Control', 'no-store');
+            return res.send(DASHBOARD_RETURN);
+        }
     } catch {
         return res.redirect('/login');
     }
@@ -33,12 +45,17 @@ router.get('/dashboard.js', (_req, res) => {
     res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
     res.sendFile(path.join(PAGES, 'dashboard.js'));
 });
+// Page scripts. No page has an inline script, so the CSP needs no 'unsafe-inline'.
+router.use('/js', express.static(path.join(PAGES, 'js'), { index: false, redirect: false }));
 router.get('/register',  (_req, res) => res.sendFile(path.join(PAGES, 'register.html')));
 router.get('/terms',     (_req, res) => res.sendFile(path.join(PAGES, 'terms.html')));
 router.get('/privacy',   (_req, res) => res.sendFile(path.join(PAGES, 'privacy.html')));
+// The same two files docs.html pins by hash, and nothing else from that CDN.
+const SWAGGER = 'https://unpkg.com/swagger-ui-dist@5.36.0';
 router.get('/docs', (_req, res) => {
     res.setHeader('Content-Security-Policy',
-        "default-src 'self'; script-src 'self' 'unsafe-inline' https://unpkg.com; style-src 'self' 'unsafe-inline' https://unpkg.com; connect-src 'self' https://unpkg.com; img-src 'self' data:; font-src 'self' https://unpkg.com; object-src 'none'; frame-src 'none';"
+        `default-src 'self'; script-src 'self' ${SWAGGER}/swagger-ui-bundle.js; style-src 'self' 'unsafe-inline' ${SWAGGER}/swagger-ui.css; ` +
+        "connect-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; frame-src 'none'"
     );
     res.sendFile(path.join(PAGES, 'docs.html'));
 });
@@ -76,29 +93,13 @@ input:focus{border-color:#58a6ff}
 a{color:#58a6ff;text-decoration:none}</style></head>
 <body><div class="card">
 <h1>Recover API Key</h1>
-<p>Enter your registered email and we'll send a new API key.</p>
+<p>Enter your registered email. We'll send a sign-in link; create a new key in the dashboard.</p>
 <input type="email" id="email" placeholder="you@example.com" autocomplete="email">
-<button class="btn" id="btn">Send key</button>
+<button class="btn" id="btn">Send sign-in link</button>
 <div class="msg" id="msg"></div>
 <p style="margin-top:24px;font-size:13px"><a href="/register">Create a new account</a> &nbsp;·&nbsp; <a href="/dashboard">Dashboard</a></p>
 </div>
-<script>
-document.getElementById('btn').addEventListener('click', async () => {
-  const email = document.getElementById('email').value.trim();
-  const msg = document.getElementById('msg');
-  const btn = document.getElementById('btn');
-  msg.className = 'msg'; msg.textContent = '';
-  if (!email) { msg.className = 'msg err'; msg.textContent = 'Please enter your email.'; return; }
-  btn.disabled = true; btn.textContent = 'Sending…';
-  try {
-    const r = await fetch('/api/v1/resend-key', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email }) });
-    const j = await r.json();
-    if (r.ok) { msg.className = 'msg ok'; msg.textContent = j.message; }
-    else { msg.className = 'msg err'; msg.textContent = j.error || 'Request failed.'; }
-  } catch { msg.className = 'msg err'; msg.textContent = 'Network error — please try again.'; }
-  btn.disabled = false; btn.textContent = 'Send key';
-});
-</script></body></html>`);
+<script src="/js/recover.js"></script></body></html>`);
 });
 
 module.exports = router;

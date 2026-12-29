@@ -49,6 +49,7 @@ async function apiFetch(path, opts = {}) {
   });
   if (r.status === 401) { window.location.href = '/login'; return; }
   if (!r.ok) { const err = new Error(r.status); err.status = r.status; throw err; }
+  if (r.status === 204) return null;
   return r.json();
 }
 
@@ -67,7 +68,10 @@ function showList() {
   showScreen('list-screen');
 }
 
-function logout() {  document.getElementById('logout-btn').style.display = 'none';  showScreen('auth-screen');
+// The session cookie is HttpOnly, so only the server can end it.
+async function logout() {
+  try { await fetch(API + '/api/v1/session', { method: 'DELETE', credentials: 'same-origin' }); } catch { /* best effort */ }
+  window.location.href = '/login';
 }
 
 // ── Dashboard (list view) ─────────────────────────────────────────────────────
@@ -459,6 +463,19 @@ document.getElementById('cve-input').addEventListener('keydown', e => {
 
 // ── Key management ────────────────────────────────────────────────────────────
 
+const KEY_WARN_DAYS = 14;
+
+// "No expiry", "Expired 2026-01-02", or the date, highlighted when it is
+// KEY_WARN_DAYS or fewer away.
+function keyExpiryCell(iso) {
+  if (!iso) return '<td class="c-muted">No expiry</td>';
+  const date = esc(iso.slice(0, 10));
+  const days = Math.ceil((new Date(iso) - Date.now()) / 86400000);
+  if (days <= 0) return `<td class="c-red">Expired ${date}</td>`;
+  if (days <= KEY_WARN_DAYS) return `<td class="c-yellow">${date} (in ${days} day${days === 1 ? '' : 's'})</td>`;
+  return `<td class="c-muted">${date}</td>`;
+}
+
 async function loadKeys() {
   const el = document.getElementById('keys-wrap');
   try {
@@ -471,7 +488,7 @@ async function loadKeys() {
     el.innerHTML = `
       <div class="table-wrap"><table>
         <thead><tr>
-          <th>Name</th><th>Scopes</th><th>Created</th><th>Last used</th><th></th>
+          <th>Name</th><th>Scopes</th><th>Created</th><th>Last used</th><th>Expires</th><th></th>
         </tr></thead>
         <tbody>${keys.map(k => `
           <tr>
@@ -479,6 +496,7 @@ async function loadKeys() {
             <td>${(k.scopes || []).map(s => `<span class="eco">${esc(s)}</span>`).join(' ')}</td>
             <td class="c-muted">${timeAgo(k.created_at)}</td>
             <td class="c-muted">${k.last_used_at ? timeAgo(k.last_used_at) : 'Never'}</td>
+            ${keyExpiryCell(k.expires_at)}
             <td><button class="btn-sm" style="border-color:var(--red);color:var(--red)" data-revoke="${esc(k.id)}">Revoke</button></td>
           </tr>`).join('')}
         </tbody>
@@ -495,6 +513,7 @@ document.getElementById('new-key-btn').addEventListener('click', () => {
   form.style.display = showing ? 'none' : 'block';
   document.getElementById('new-key-result').style.display = 'none';
   document.getElementById('new-key-name').value = '';
+  document.getElementById('new-key-expiry').value = '365';
 });
 document.getElementById('cancel-key-btn').addEventListener('click', () => {
   document.getElementById('new-key-form').style.display = 'none';
@@ -510,6 +529,8 @@ document.getElementById('create-key-btn').addEventListener('click', async () => 
   if (document.getElementById('scope-read').checked)   scopes.push('sbom:read');
   if (document.getElementById('scope-admin').checked)  scopes.push('org:admin');
   if (!scopes.length) { alert('Select at least one scope.'); return; }
+  const expiry = document.getElementById('new-key-expiry').value;
+  const expires_in_days = expiry === 'never' ? null : Number(expiry);
 
   const btn = document.getElementById('create-key-btn');
   btn.disabled = true;
@@ -518,7 +539,7 @@ document.getElementById('create-key-btn').addEventListener('click', async () => 
   try {
     const data = await apiFetch('/api/v1/keys', {
       method: 'POST',
-      body: JSON.stringify({ name, scopes }),
+      body: JSON.stringify({ name, scopes, expires_in_days }),
     });
     document.getElementById('new-key-value').textContent = data.api_key;
     document.getElementById('new-key-result').style.display = 'block';
@@ -684,8 +705,11 @@ function downloadHTML() {
 function printReport() {
   const html = buildReport();
   const win = window.open('', '_blank');
+  if (!win) { alert('Your browser blocked the report window. Allow pop-ups for this site, then try again.'); return; }
   win.document.write(html);
   win.document.close();
+  // The window inherits this page's CSP, which blocks the button's inline onclick.
+  win.document.querySelector('.print-btn').onclick = () => win.print();
   win.addEventListener('load', () => win.print());
 }
 
@@ -906,14 +930,15 @@ document.getElementById('scan-repo').addEventListener('keydown', e => {
 const PLAN_LABELS = {
   free:     { name: 'Free',     desc: 'Generate SBOMs · 1 app · 7-day history' },
   starter:  { name: 'Hosted',  desc: 'Track your apps · 10 apps · 30-day history' },
-  team:     { name: 'Team',     desc: 'Protect every PR · 50 apps · 5 seats · 180-day history' },
-  business: { name: 'Business', desc: 'Manage org exposure · 250 apps · 20 seats · 1-year history' },
+  team:     { name: 'Team',     desc: 'Protect every PR · 50 apps · 180-day history' },
+  business: { name: 'Business', desc: 'Manage org exposure · 250 apps · 1-year history' },
   enterprise:{ name:'Enterprise',desc:'Governed supply-chain risk at scale' },
 };
 
 // price IDs injected from the server at page load (see loadBilling)
 let PRICES = {};
 let currentBillingCycle = 'monthly';
+let stripeTrialUsed = false;   // checkout gives one 14-day trial per org (routes/billing.js)
 
 async function loadBilling() {
   try {
@@ -962,13 +987,13 @@ function renderBilling(data) {
   const upgradeBtn = document.getElementById('billing-upgrade-btn');
   const manageBtn  = document.getElementById('billing-manage-btn');
 
-  if (plan === 'free' || plan === 'starter' || status === 'canceled') {
-    upgradeBtn.style.display = '';
-    manageBtn.style.display  = 'none';
-  } else if (data.has_payment_method) {
-    upgradeBtn.style.display = 'none';
-    manageBtn.style.display  = '';
-  }
+  // Checkout always starts a new subscription, so an org that has one gets
+  // Manage billing (where it can cancel) and never a second checkout.
+  const subscribed = !!status && status !== 'canceled';
+  stripeTrialUsed  = !!data.has_payment_method;
+  upgradeBtn.style.display = !subscribed && ['free', 'trial', 'starter'].includes(plan) ? '' : 'none';
+  manageBtn.style.display  = data.has_payment_method ? '' : 'none';
+  document.getElementById('billing-cancel-note').style.display = subscribed && data.has_payment_method ? '' : 'none';
 }
 
 function setBillingCycle(cycle) {
@@ -983,27 +1008,40 @@ function setBillingCycle(cycle) {
 }
 
 const PLAN_CARD_META = [
-  { plan: 'starter',  label: 'Hosted',  monthly: '$49/mo', annual: '$490/yr', save: '' },
-  { plan: 'team',     label: 'Team',     monthly: '$99/mo', annual: '$990/yr', save: 'Most popular' },
-  { plan: 'business', label: 'Business', monthly: '$299/mo',annual: '$2,990/yr',save: '' },
+  { plan: 'starter',  label: 'Hosted',   monthly: '$49',  annual: '$490',   save: '' },
+  { plan: 'team',     label: 'Team',     monthly: '$99',  annual: '$990',   save: 'Most popular' },
+  { plan: 'business', label: 'Business', monthly: '$299', annual: '$2,990', save: '' },
 ];
+
+// The renewal terms have to sit next to the button and be agreed to before
+// checkout (California Business and Professions Code 17602).
+function renewalTerms(price, cycle, trialUsed) {
+  const period = cycle === 'annual' ? 'year' : 'month';
+  const charge = trialUsed ? `${price} per ${period} plus any tax, starting today` : `Free for 14 days, then ${price} per ${period} plus any tax`;
+  return `${charge}. Renews automatically every ${period} until you cancel. Cancel any time under Manage billing.`;
+}
 
 function renderPlanCards() {
   const container = document.getElementById('plan-cards');
   container.innerHTML = PLAN_CARD_META.map(p => {
     const priceId = PRICES[`${p.plan}_${currentBillingCycle}`];
     const price   = currentBillingCycle === 'annual' ? p.annual : p.monthly;
-    return `<div style="background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:14px">
+    const suffix  = currentBillingCycle === 'annual' ? '/yr' : '/mo';
+    return `<div style="background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:14px;display:flex;flex-direction:column">
       <div style="font-weight:700;font-size:13px;margin-bottom:2px">${p.label}${p.save ? ` <span style="color:var(--accent);font-size:10px;font-weight:600">${p.save}</span>` : ''}</div>
-      <div style="font-size:18px;font-weight:800;margin-bottom:10px">${price}</div>
-      <button class="btn-sm plan-select-btn" data-price-id="${priceId || ''}" style="width:100%;border-color:var(--accent);color:var(--accent)">
-        Select
+      <div style="font-size:18px;font-weight:800;margin-bottom:10px">${price}${suffix}</div>
+      <p class="plan-terms" style="font-size:13px;line-height:1.5;color:var(--text);margin-bottom:10px;flex:1">${renewalTerms(price, currentBillingCycle, stripeTrialUsed)}</p>
+      <label style="display:flex;gap:8px;align-items:flex-start;font-size:13px;line-height:1.5;margin-bottom:10px;cursor:pointer">
+        <input type="checkbox" class="plan-consent" style="margin-top:3px;flex-shrink:0"> I agree to the automatic renewal of ${p.label}
+      </label>
+      <button class="btn-sm plan-select-btn" data-price-id="${priceId || ''}" disabled style="width:100%;border-color:var(--accent);color:var(--accent)">
+        Choose ${p.label}
       </button>
     </div>`;
   }).join('');
 }
 
-async function startCheckout(priceId) {
+async function startCheckout(priceId, agreedTerms) {
   const errEl = document.getElementById('plan-picker-error');
   errEl.style.display = 'none';
 
@@ -1016,7 +1054,7 @@ async function startCheckout(priceId) {
   try {
     const data = await apiFetch('/api/v1/billing/checkout', {
       method: 'POST',
-      body: JSON.stringify({ priceId }),
+      body: JSON.stringify({ priceId, agreed_terms: agreedTerms }),
     });
     window.location.href = data.url;
   } catch (err) {
@@ -1028,9 +1066,14 @@ async function startCheckout(priceId) {
 document.getElementById('cycle-monthly').addEventListener('click', () => setBillingCycle('monthly'));
 document.getElementById('cycle-annual').addEventListener('click',  () => setBillingCycle('annual'));
 
+document.getElementById('plan-cards').addEventListener('change', (e) => {
+  if (!e.target.matches('.plan-consent')) return;
+  e.target.closest('label').nextElementSibling.disabled = !e.target.checked;
+});
+
 document.getElementById('plan-cards').addEventListener('click', (e) => {
   const btn = e.target.closest('.plan-select-btn');
-  if (btn) startCheckout(btn.dataset.priceId);
+  if (btn) startCheckout(btn.dataset.priceId, btn.parentElement.querySelector('.plan-terms').textContent);
 });
 
 document.getElementById('billing-upgrade-btn').addEventListener('click', () => {
@@ -1097,10 +1140,12 @@ document.getElementById('delete-confirm-btn').addEventListener('click', async ()
       body: JSON.stringify({ confirm: 'delete my account' }),
     });
     logout();
-  } catch {
+  } catch (err) {
     btn.disabled = false;
     btn.textContent = 'Delete forever';
-    alert('Deletion failed — please try again.');
+    alert(err.status === 502 || err.status === 503
+      ? 'Your subscription could not be cancelled, so nothing was deleted. Try again in a few minutes.'
+      : 'Deletion failed. Please try again.');
   }
 });
 

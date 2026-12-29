@@ -10,6 +10,8 @@
  */
 
 const crypto = require('crypto');
+const { UNKNOWN, isLocal, hexHashes } = require('../component');
+const { LICENSE_IDS, isExpression } = require('./licenses');
 
 // Default to 1.6 for downstream ingestion safety — 1.6 already carries the full
 // ML-BOM (modelCard) capability. 1.7 is an explicit opt-in via meta.specVersion.
@@ -23,6 +25,7 @@ const SCHEMA_URL = (v) => `http://cyclonedx.org/schema/bom-${v}.schema.json`;
  * @param {string} meta.name     - component/repo being described
  * @param {string} meta.version  - version / tag
  * @param {string} [meta.author] - author name or org
+ * @param {boolean} [meta.incomplete] - packages are missing from `components`
  * @param {string} [meta.specVersion] - '1.6' (default) or '1.7'
  * @returns {object} parsed JSON object (call JSON.stringify to serialise)
  */
@@ -56,7 +59,8 @@ function generateCycloneDX(components, meta = {}) {
  * Completeness declaration (CycloneDX `compositions`) — Pillar 5.
  *
  * Declares how complete the BOM's knowledge is. Library deps from a lock file
- * are a `complete` graph. AI components are inherently `incomplete`: detection
+ * are a `complete` graph, unless one has no version, a file was skipped, or the
+ * file names only direct dependencies. AI components are inherently `incomplete`: detection
  * finds what is referenced locally, but a model's full training-data lineage
  * and runtime tool set cannot be proven from a static scan — declaring this
  * honestly is exactly what the spec's aggregate field is for.
@@ -64,13 +68,14 @@ function generateCycloneDX(components, meta = {}) {
 function buildCompositions(components, meta) {
     // The root component is carried via metadata.component, so it is not repeated
     // here; compositions only declare the completeness of the assembly graph.
-    void meta;
-    const libRefs = components.filter((c) => c.ecosystem !== 'ai').map((c) => c.purl);
+    const libs    = components.filter((c) => c.ecosystem !== 'ai');
+    const libRefs = libs.map((c) => c.purl);
     const aiRefs  = components.filter((c) => c.ecosystem === 'ai').map((c) => c.purl);
 
     const compositions = [];
     if (libRefs.length) {
-        compositions.push({ aggregate: 'complete', assemblies: libRefs });
+        const isIncomplete = meta.incomplete || libs.some((c) => c.version === UNKNOWN && !isLocal(c));
+        compositions.push({ aggregate: isIncomplete ? 'incomplete' : 'complete', assemblies: libRefs });
     }
     if (aiRefs.length) {
         // AI composition is incomplete: training data + agent tool scope are not
@@ -122,14 +127,13 @@ function cdxComponent(comp) {
 
     if (comp.description) c.description = comp.description;
     if (comp.homepage)    c.externalReferences = [{ type: 'website', url: comp.homepage }];
+    if (comp.properties)  c.properties = comp.properties;
 
-    if (comp.licenses && comp.licenses.length > 0) {
-        c.licenses = comp.licenses.map((l) => ({ license: { id: l } }));
-    }
+    const licenses = buildLicenses(comp.licenses);
+    if (licenses.length > 0) c.licenses = licenses;
 
-    if (comp.hashes && comp.hashes.length > 0) {
-        c.hashes = comp.hashes.map((h) => ({ alg: h.alg, content: h.content }));
-    }
+    const hashes = hexHashes(comp.hashes);
+    if (hashes.length > 0) c.hashes = hashes;
 
     if (comp.scope && comp.scope !== 'required') {
         c.scope = comp.scope === 'dev' ? 'excluded' : 'optional';
@@ -152,6 +156,16 @@ function cdxComponent(comp) {
     return c;
 }
 
+// CycloneDX takes a known SPDX id, one expression ("MIT OR Apache-2.0"), or a name for the rest.
+function buildLicenses(licenses = []) {
+    const texts = licenses.filter((l) => typeof l === 'string');
+    return texts.map((text) => {
+        const id = LICENSE_IDS.get(text.toLowerCase());
+        if (id) return { license: { id } };
+        return texts.length === 1 && isExpression(text) ? { expression: text } : { license: { name: text } };
+    });
+}
+
 // Map a model architecture class to a CycloneDX modelArchitecture descriptor.
 // Only well-known suffixes are mapped — anything else is left unset rather than
 // guessed, so the field is trustworthy.
@@ -167,6 +181,7 @@ function deriveModelArchitecture(architectures = []) {
 
 // Task tag → human-readable task label, matching the modelCard convention.
 const TASK_LABELS = {
+    __proto__: null,
     'text-generation': 'Text Generation', 'text2text-generation': 'Text-to-Text Generation',
     'fill-mask': 'Masked Language Modeling', 'text-classification': 'Text Classification',
     'token-classification': 'Token Classification', 'question-answering': 'Question Answering',
@@ -204,18 +219,18 @@ function buildModelCard(comp) {
     if (arch) modelParameters.modelArchitecture = arch;
 
     // Datasets are declared as standalone type:"data" components in the flat
-    // components array; the modelCard references them by matching bom-ref so a
+    // components array; the modelCard references them by their bom-ref so a
     // scanner finds them at the top level (no duplicated metadata). Pillar 2.
     const datasets = (m.datasets || [])
         .map((ds) => (typeof ds === 'string' ? ds : ds?.name))
         .filter(Boolean)
-        .map((id) => ({ 'bom-ref': datasetBomRef(id) }));
+        .map((id) => ({ ref: datasetBomRef(id) }));
     if (datasets.length) modelParameters.datasets = datasets;
 
     // inputs/outputs are determinable for text tasks
     if (task && TEXT_TASKS.has(task)) {
-        modelParameters.inputs  = [{ format: 'string', description: 'Input text' }];
-        modelParameters.outputs = [{ format: 'string', description: 'Generated text' }];
+        modelParameters.inputs  = [{ format: 'string' }];
+        modelParameters.outputs = [{ format: 'string' }];
     }
 
     const card = {};
@@ -327,9 +342,10 @@ function deriveAgenticAuthority(meta) {
 function buildDependencies(components) {
     // CycloneDX dependencies: { ref: purl, dependsOn: [purl, ...] }
     // Include every component even if it has no deps (explicit empty array = leaf node)
+    const refs = new Set(components.map((c) => c.purl));
     return components.map((comp) => ({
         ref: comp.purl,
-        dependsOn: comp.dependsOn || [],
+        dependsOn: (comp.dependsOn || []).filter((purl) => refs.has(purl)),
     }));
 }
 
@@ -349,18 +365,17 @@ function buildVulnerabilities(components) {
 
             const cveAlias = v.aliases?.find((a) => a.startsWith('CVE-')) || null;
             const entry    = {
-                'bom-ref': `vuln-${v.id}`,
+                'bom-ref': `vuln-${v.id}-${comp.purl}`,
                 id:         v.id,
                 source:     { name: 'OSV', url: v.url },
                 affects:    [{ ref: comp.purl }],
                 description: v.summary || '',
             };
 
-            if (v.cvss) {
+            if (v.severity && v.severity !== 'UNKNOWN') {
                 entry.ratings = [{
-                    score:    parseFloat(v.cvss) || null,
-                    severity: (v.severity || 'unknown').toLowerCase(),
-                    method:   'CVSSv3',
+                    severity: v.severity.toLowerCase(),
+                    ...(v.cvss !== null && { score: v.cvss, method: 'CVSSv3' }),
                 }];
             }
 

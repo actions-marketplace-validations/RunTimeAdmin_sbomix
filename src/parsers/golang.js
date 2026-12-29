@@ -1,17 +1,16 @@
 'use strict';
 
 /**
- * Go modules parser.
- * Reads both go.mod (direct vs indirect markers) and go.sum (hashes).
+ * Go modules parser: go.mod, with the hashes from go.sum.
  *
- * go.sum has every module downloaded including transitive deps.
- * go.mod marks which are direct ("require" without "// indirect").
- * Together they give a complete, accurate dependency graph.
+ * Since Go 1.17, go.mod lists every module the build needs, at the version it uses.
+ * Before that it leaves out most indirect ones, so those come from go.sum. That file
+ * can also hold versions the build no longer uses.
  */
 
 const fs = require('fs');
 const path = require('path');
-const { createComponent } = require('../component');
+const { createComponent, unreadPart, UNKNOWN } = require('../component');
 
 /**
  * Parse a directory containing go.mod and optionally go.sum.
@@ -23,103 +22,104 @@ function parseGoModules(dir) {
 
     if (!fs.existsSync(modPath)) return [];
 
-    const directDeps = parseGoMod(modPath);
-    const hashes = fs.existsSync(sumPath) ? parseGoSum(sumPath) : new Map();
+    const mod = parseGoMod(modPath);
+    // go.mod was found by a walk that skips symlinks; go.sum is opened by name, so check it too.
+    const sumIsFile = (() => { try { return fs.lstatSync(sumPath).isFile(); } catch { return false; } })();
+    const sum = sumIsFile ? parseGoSum(sumPath) : { hashes: new Map(), isOdd: true };
 
-    // go.sum has entries for both the module itself and its go.mod file.
-    // We want unique module@version pairs (ignore the "/go.mod" suffix entries).
-    const seen = new Set();
-    const components = [];
+    const modules = new Map();   // "path@version" → { name, version }
+    const add = (name, version) => modules.set(`${name}@${version}`, { name, version });
 
-    for (const [modVer, hashList] of hashes) {
-        if (modVer.endsWith('/go.mod')) continue; // skip go.mod hash entries
-        if (seen.has(modVer)) continue;
-        seen.add(modVer);
-
-        const atIdx = modVer.lastIndexOf('@');
-        if (atIdx === -1) continue;
-        const name = modVer.slice(0, atIdx);
-        const version = modVer.slice(atIdx + 1);
-
-        const isDirectSet = directDeps.direct.has(`${name}@${version}`);
-        const scope = isDirectSet ? 'required' : 'required'; // all are required; direct flag is metadata
-
-        const h1Hashes = hashList.map((h) => ({
-            alg: 'SHA-256',
-            content: h.replace(/^h1:/, ''), // h1: prefix = SHA-256 of zip hash tree
-        }));
-
-        components.push(createComponent({
-            name,
-            version,
-            ecosystem: 'golang',
-            scope,
-            hashes: h1Hashes,
-        }));
+    for (const [name, version] of mod.requires) {
+        const other = mod.replaces.get(`${name}@${version}`) || mod.replaces.get(name);
+        if (!other) add(name, version);
+        else if (other.version) add(other.name, other.version);
+        // Replaced by a folder: one of the project's own modules, or a changed copy of
+        // someone else's. People write v0.0.0 for a module that has no release.
+        else if (version !== 'v0.0.0' && !isOwnModule(name, mod.name)) add(name, UNKNOWN);
     }
 
-    // If go.sum is missing (vendored project), fall back to go.mod requires only
-    if (hashes.size === 0) {
-        for (const [modVer] of directDeps.all) {
-            const atIdx = modVer.lastIndexOf('@');
-            if (atIdx === -1) continue;
-            components.push(createComponent({
-                name: modVer.slice(0, atIdx),
-                version: modVer.slice(atIdx + 1),
-                ecosystem: 'golang',
-            }));
+    let isOdd = mod.isOdd;
+    const minor = /^1\.(\d+)/.exec(mod.go);
+    if (!minor || Number(minor[1]) < 17) {
+        const listed = new Set(mod.requires.map(([name]) => name));
+        isOdd ||= sum.isOdd && modules.size > 0;
+        for (const key of sum.hashes.keys()) {
+            const at = key.lastIndexOf('@');
+            if (!listed.has(key.slice(0, at))) add(key.slice(0, at), key.slice(at + 1));
+        }
+        // A module that comes from a folder isn't in go.sum.
+        for (const { from, version } of mod.replaces.values()) {
+            if (!version && !listed.has(from) && !isOwnModule(from, mod.name)) add(from, UNKNOWN);
         }
     }
 
+    const components = [...modules].map(([key, { name, version }]) => createComponent({
+        name,
+        version,
+        ecosystem: 'golang',
+        // h1: is the SHA-256 of the list of files in the module's zip
+        hashes: (sum.hashes.get(key) || []).map((h) => ({ alg: 'SHA-256', content: h.replace(/^h1:/, '') })),
+    }));
+    if (isOdd) components.push(unreadPart('golang'));
     return components;
 }
 
-function parseGoMod(filePath) {
-    const raw = fs.readFileSync(filePath, 'utf8');
-    const direct = new Set();
-    const all = new Map();
-
-    let inRequire = false;
-    for (const line of raw.split('\n')) {
-        const t = line.trim();
-        if (t === 'require (') { inRequire = true; continue; }
-        if (t === ')' && inRequire) { inRequire = false; continue; }
-
-        // Single-line require: "require module v1.2.3"
-        const singleMatch = t.match(/^require\s+(\S+)\s+(\S+)(\s+\/\/\s*indirect)?/);
-        if (singleMatch) {
-            const key = `${singleMatch[1]}@${singleMatch[2]}`;
-            all.set(key, true);
-            if (!singleMatch[3]) direct.add(key);
-            continue;
-        }
-
-        if (inRequire) {
-            const m = t.match(/^(\S+)\s+(\S+)(\s+\/\/\s*indirect)?/);
-            if (m && !t.startsWith('//')) {
-                const key = `${m[1]}@${m[2]}`;
-                all.set(key, true);
-                if (!m[3]) direct.add(key);
-            }
-        }
-    }
-
-    return { direct, all };
+// In the same repository as the main module, going by the path. Go can't download a module
+// without a dot in the first part of its path, so that is a local one too.
+function isOwnModule(name, main) {
+    const parts = main.split('/');
+    const repo  = parts.slice(0, /^(?:github\.com|gitlab\.com|bitbucket\.org|codeberg\.org|gitea\.com|git\.sr\.ht|golang\.org)$/.test(parts[0]) ? 3 : 2).join('/');
+    return !name.split('/', 1)[0].includes('.') || `${name}/`.startsWith(`${repo}/`);
 }
 
-function parseGoSum(filePath) {
-    const raw = fs.readFileSync(filePath, 'utf8');
-    const hashes = new Map();
+function parseGoMod(filePath) {
+    // isOdd: there are lines Go wouldn't accept, so modules can be missing
+    const mod = { name: '', go: '', requires: [], replaces: new Map(), isOdd: false };
 
-    for (const line of raw.split('\n')) {
-        const parts = line.trim().split(/\s+/);
-        if (parts.length !== 3) continue;
-        const [modVer, , hash] = parts;
-        if (!hashes.has(modVer)) hashes.set(modVer, []);
-        hashes.get(modVer).push(hash);
+    const read = (verb, args) => {
+        const arrow = args.indexOf('=>');
+        if (verb === 'go') mod.go = args[0] || '';
+        else if (verb === 'module') mod.name = args[0] || '';
+        else if (verb === 'require' && args.length === 2 && /^v\d/.test(args[1])) mod.requires.push(args);
+        else if (verb === 'replace' && arrow > 0) {
+            const [name, version] = args.slice(arrow + 1);
+            mod.replaces.set(args.slice(0, arrow).join('@'), { from: args[0], name, version });
+        } else if (!/^(?:exclude|retract|toolchain|godebug|tool|ignore)$/.test(verb)) mod.isOdd = true;
+    };
+
+    let block = '';   // the verb of "require ("
+    for (const line of fs.readFileSync(filePath, 'utf8').replace(/^\ufeff/, '').split('\n')) {
+        const words = (line.split('//', 1)[0].match(/"[^"]*"|`[^`]*`|[()]|[^\s()]+/g) || [])
+            .map((word) => word.replace(/^["`]|["`]$/g, ''));
+        if (words.length === 0) continue;
+        if (block && words[0] === ')') block = '';
+        else if (block) read(block, words);
+        else if (words[1] === '(' && words.length === 2) block = words[0];
+        else if (words[1] !== '(' || words[2] !== ')') read(words[0], words.slice(1));
     }
+    if (block) mod.isOdd = true;
+    return mod;
+}
 
-    return hashes;
+// Lines are "path version h1:hash", and "path version/go.mod h1:hash" for a module's go.mod,
+// which Go also reads for versions it doesn't use.
+function parseGoSum(filePath) {
+    const hashes = new Map();
+    let isOdd = false;
+    for (const line of fs.readFileSync(filePath, 'utf8').split('\n')) {
+        const parts = line.trim().split(/\s+/);
+        if (parts.length !== 3) {
+            isOdd ||= parts[0] !== '';
+            continue;
+        }
+        const [name, version, hash] = parts;
+        if (version.endsWith('/go.mod')) continue;
+        const key = `${name}@${version}`;
+        if (!hashes.has(key)) hashes.set(key, []);
+        hashes.get(key).push(hash);
+    }
+    return { hashes, isOdd };
 }
 
 module.exports = { parseGoModules };

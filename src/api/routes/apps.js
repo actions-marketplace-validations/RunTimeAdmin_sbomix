@@ -8,6 +8,9 @@ const { explainVulnRows }           = require('../../explain');
 const { buildAgentTrustReport, renderAgentTrustReportHTML } = require('../../agentTrustReport');
 const appsRepo  = require('../repositories/appsRepo');
 const sbomsRepo = require('../repositories/sbomsRepo');
+const { parsePage, pageOf, PAGE_ERROR } = require('../pagination');
+const { isUuid }    = require('../uuid');
+const { explainLimiter } = require('../middleware/rateLimits');
 
 // Adapt a stored SBOM row (cyclonedx/aibom JSONB + a few sboms columns) into
 // the { cyclonedx, aiBom, components, stats } shape buildAgentTrustReport
@@ -45,11 +48,13 @@ router.get('/api/v1/apps', requireScope('sbom:read'), async (req, res) => {
 });
 
 router.get('/api/v1/apps/:name/vulns', requireScope('sbom:read'), async (req, res) => {
+    const page = parsePage(req.query);
+    if (!page) return res.status(400).json(PAGE_ERROR);
     try {
         const app = await appsRepo.findByName(db, req.org.id, req.params.name);
         if (!app) return res.status(404).json({ error: 'App not found' });
-        const vulnerabilities = await appsRepo.getVulns(db, req.org.id, app.id);
-        res.json({ vulnerabilities });
+        const { rows: vulnerabilities, next_offset } = pageOf(await appsRepo.getVulns(db, req.org.id, app.id, page), page);
+        res.json({ vulnerabilities, next_offset });
     } catch (err) {
         console.error('[apps/vulns]', err.message);
         res.status(500).json({ error: 'Internal server error' });
@@ -68,11 +73,13 @@ router.get('/api/v1/apps/:name/sbom', requireScope('sbom:read'), async (req, res
 });
 
 router.get('/api/v1/apps/:name/components', requireScope('sbom:read'), async (req, res) => {
+    const page = parsePage(req.query);
+    if (!page) return res.status(400).json(PAGE_ERROR);
     try {
         const app = await appsRepo.findByName(db, req.org.id, req.params.name);
         if (!app) return res.status(404).json({ error: 'App not found' });
-        const components = await appsRepo.getComponents(db, req.org.id, app.id);
-        res.json({ components });
+        const { rows: components, next_offset } = pageOf(await appsRepo.getComponents(db, req.org.id, app.id, page), page);
+        res.json({ components, next_offset });
     } catch (err) {
         console.error('[apps/components]', err.message);
         res.status(500).json({ error: 'Internal server error' });
@@ -90,13 +97,14 @@ router.get('/api/v1/apps/:name/sbom/download', requireScope('sbom:read'), async 
 
         if (format === 'spdx') {
             if (!row.spdx) return res.status(404).json({ error: 'No SPDX document stored for this app' });
+            // attachment() quotes the app name safely and adds filename* for non-Latin1 names
+            res.attachment(`${req.params.name}-sbom.spdx.json`);
             res.setHeader('Content-Type', 'application/json');
-            res.setHeader('Content-Disposition', `attachment; filename="${req.params.name}-sbom.spdx.json"`);
             return res.json(row.spdx);
         }
 
+        res.attachment(`${req.params.name}-sbom.cdx.json`);
         res.setHeader('Content-Type', 'application/vnd.cyclonedx+json');
-        res.setHeader('Content-Disposition', `attachment; filename="${req.params.name}-sbom.cdx.json"`);
         res.json(row.cyclonedx);
     } catch (err) {
         console.error('[sbom/download]', err.message);
@@ -123,12 +131,12 @@ router.get('/api/v1/apps/:name/agent-trust-report', requireScope('sbom:read'), a
         });
 
         if (format === 'html') {
+            res.attachment(`${req.params.name}-agent-trust-report.html`);
             res.setHeader('Content-Type', 'text/html; charset=utf-8');
-            res.setHeader('Content-Disposition', `attachment; filename="${req.params.name}-agent-trust-report.html"`);
             return res.send(renderAgentTrustReportHTML(report));
         }
+        res.attachment(`${req.params.name}-agent-trust-report.json`);
         res.setHeader('Content-Type', 'application/json');
-        res.setHeader('Content-Disposition', `attachment; filename="${req.params.name}-agent-trust-report.json"`);
         res.json(report);
     } catch (err) {
         console.error('[agent-trust-report]', err.message);
@@ -137,6 +145,10 @@ router.get('/api/v1/apps/:name/agent-trust-report', requireScope('sbom:read'), a
 });
 
 router.get('/api/v1/apps/:name/diff', requireScope('sbom:read'), async (req, res) => {
+    const { from, to } = req.query;
+    if ((from && !isUuid(from)) || (to && !isUuid(to))) {
+        return res.status(400).json({ error: 'from and to must be SBOM ids (UUIDs)' });
+    }
     try {
         const app = await appsRepo.findByName(db, req.org.id, req.params.name);
         if (!app) return res.status(404).json({ error: 'App not found' });
@@ -158,8 +170,8 @@ router.get('/api/v1/apps/:name/diff', requireScope('sbom:read'), async (req, res
             sbomsRepo.getComponents(db, toId,   req.org.id),
             sbomsRepo.getVulns(db, fromId, req.org.id),
             sbomsRepo.getVulns(db, toId,   req.org.id),
-            sbomsRepo.getMeta(db, fromId, req.org.id),
-            sbomsRepo.getMeta(db, toId,   req.org.id),
+            sbomsRepo.getMeta(db, fromId, req.org.id, app.id),
+            sbomsRepo.getMeta(db, toId,   req.org.id, app.id),
         ]);
 
         if (!fromMeta || !toMeta) return res.status(404).json({ error: 'SBOM not found' });
@@ -187,7 +199,7 @@ router.get('/api/v1/apps/:name/diff', requireScope('sbom:read'), async (req, res
     }
 });
 
-router.post('/api/v1/apps/:name/explain', requireScope('sbom:read'), async (req, res) => {
+router.post('/api/v1/apps/:name/explain', requireScope('sbom:read'), explainLimiter, async (req, res) => {
     const explainReady = process.env.EXPLAIN_API_KEY ||
         (process.env.EXPLAIN_BASE_URL || '').includes('localhost') ||
         (process.env.EXPLAIN_BASE_URL || '').includes('127.0.0.1');
@@ -215,10 +227,15 @@ router.get('/api/v1/search', requireScope('sbom:read'), async (req, res) => {
     const { cve, osv } = req.query;
     const id = cve || osv;
     if (!id) return res.status(400).json({ error: 'Provide ?cve= or ?osv= parameter' });
+    if (typeof id !== 'string' || id.length > 200) {
+        return res.status(400).json({ error: 'cve or osv must be a single value of 200 characters or fewer' });
+    }
+    const page = parsePage(req.query);
+    if (!page) return res.status(400).json(PAGE_ERROR);
 
     try {
-        const results = await appsRepo.searchByCveOrOsv(db, req.org.id, id);
-        res.json({ query: id, exposedApps: results.length, results });
+        const { rows: results, next_offset } = pageOf(await appsRepo.searchByCveOrOsv(db, req.org.id, id, page), page);
+        res.json({ query: id, exposedApps: results.length, results, next_offset });
     } catch (err) {
         console.error('[search]', err.message);
         res.status(500).json({ error: 'Internal server error' });

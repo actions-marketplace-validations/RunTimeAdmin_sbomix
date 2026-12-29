@@ -13,6 +13,7 @@ const { parseGemfileLock }          = require('../src/parsers/ruby');
 const { parseComposerLock }         = require('../src/parsers/php');
 const { parseSwiftPackageResolved } = require('../src/parsers/swift');
 const { parsePubspecLock }          = require('../src/parsers/dart');
+const { parseRequirementsTxt }      = require('../src/parsers/python');
 const { detect }                    = require('../src/parsers/detect');
 
 const FIXTURES = path.join(__dirname, 'fixtures');
@@ -57,6 +58,343 @@ describe('npm parser', () => {
         assert.ok(express.hashes.length > 0, 'no hashes on express');
         assert.equal(express.hashes[0].alg, 'SHA-512');
     });
+});
+
+// npm:chalk@5.6.1 installed under another name must be listed, and looked up, as chalk.
+describe('npm aliases', () => {
+    const fs = require('node:fs');
+    const parse = (file, text, fn) => {
+        const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'sbomix-alias-'));
+        try {
+            fs.writeFileSync(path.join(dir, file), text);
+            return fn(path.join(dir, file)).map((c) => [c.purl, c.dependsOn]);
+        } finally {
+            fs.rmSync(dir, { recursive: true });
+        }
+    };
+    const chalk = 'pkg:npm/chalk@5.6.1', scoped = 'pkg:npm/%40s%2Fp@2.0.0', app = 'pkg:npm/app@1.0.0';
+
+    test('package-lock.json v3', () => {
+        assert.deepEqual(parse('package-lock.json', JSON.stringify({ lockfileVersion: 3, packages: {
+            '': { name: 'root' },
+            'packages/app': { name: 'local-app', version: '1.0.0' },
+            'node_modules/local-app': { resolved: 'packages/app', link: true },
+            'node_modules/app': { version: '1.0.0', dependencies: { colors: 'npm:chalk@^5' } },
+            'node_modules/colors': { name: 'chalk', version: '5.6.1' },
+        } }), parsePackageLock), [['pkg:npm/local-app@1.0.0', []], [app, [chalk]], [chalk, []]]);
+    });
+
+    test('package-lock.json v1', () => {
+        assert.deepEqual(parse('package-lock.json', JSON.stringify({ lockfileVersion: 1, dependencies: {
+            app: { version: '1.0.0', requires: { colors: 'npm:chalk@5.6.1' } },
+            colors: { version: 'npm:chalk@5.6.1' },
+            other: { version: 'npm:@s/p@2.0.0' },
+        } }), parsePackageLock), [[app, [chalk]], [chalk, []], [scoped, []]]);
+    });
+
+    test('yarn.lock v1', () => {
+        const from = (name, version) => `\n  version "${version}"\n  resolved "https://registry.yarnpkg.com/${name}/-/${name.split('/').pop()}-${version}.tgz#a"`;
+        assert.deepEqual(parse('yarn.lock', [
+            '# yarn lockfile v1', '',
+            `app@^1.0.0:${from('app', '1.0.0')}\n  dependencies:\n    colors "npm:chalk@5.6.1"\n    other "npm:@s/p@^2"`, '',
+            `"colors@npm:chalk@5.6.1", chalk@^5.0.0:${from('chalk', '5.6.1')}`, '',
+            `"other@npm:@s/p@^2":${from('@s/p', '2.0.0')}`, '',
+        ].join('\n'), parseYarnLock), [[app, [chalk, scoped]], [chalk, []], [scoped, []]]);
+    });
+});
+
+// npm and yarn install the tarball in `resolved`, whatever the entry calls it. With the
+// other package in their cache they can install that one, by its checksum: both are listed.
+describe('npm lock entries are listed by the tarball they install', () => {
+    const fs = require('node:fs');
+    const parse = (file, text, fn) => {
+        const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'sbomix-tarball-'));
+        try {
+            fs.writeFileSync(path.join(dir, file), text);
+            return fn(path.join(dir, file)).map((c) => c.purl);
+        } finally {
+            fs.rmSync(dir, { recursive: true });
+        }
+    };
+    const url  = 'https://registry.npmjs.org/minimist/-/minimist-1.2.5.tgz';
+    const real = 'pkg:npm/minimist@1.2.5';
+
+    test('package-lock.json', () => {
+        const v3 = (pkg) => parse('package-lock.json', JSON.stringify({ lockfileVersion: 3, packages: { 'node_modules/minimist': pkg } }), parsePackageLock);
+        assert.deepEqual(v3({ version: '1.2.5', resolved: url }), [real]);
+        assert.deepEqual(v3({ name: 'harmless-x', version: '1.2.5', resolved: url }), [real, 'pkg:npm/harmless-x@1.2.5']);
+        assert.deepEqual(v3({ version: '9.9.9', resolved: url }), [real, 'pkg:npm/minimist@9.9.9']);
+        assert.deepEqual(v3({ version: '1.2.5', resolved: 'https://registry.npmjs.org/ms/-/ms-2.1.3.tgz' }), ['pkg:npm/ms@2.1.3', real]);
+        assert.deepEqual(v3({ resolved: url }), [real]);
+        assert.deepEqual(v3({ version: '1.2.5', link: true }), [real]);
+        // one odd field must not cost us the whole file
+        for (const odd of [1, true, {}, [], ['minimist'], { toString: 1 }, ' ', 'a b']) {
+            assert.deepEqual(v3({ name: odd, version: '1.2.5' }), ['pkg:npm/minimist@unknown'], JSON.stringify(odd));
+            assert.deepEqual(v3({ name: odd, version: '1.2.5', resolved: url }), [real, 'pkg:npm/minimist@unknown'], JSON.stringify(odd));
+            if (typeof odd !== 'string') assert.deepEqual(v3({ version: '1.2.5', resolved: odd }), ['pkg:npm/minimist@unknown'], JSON.stringify(odd));
+        }
+        assert.deepEqual(v3({ name: 'harmless-x', resolved: url }), [real, 'pkg:npm/harmless-x@unknown']);
+        assert.deepEqual(v3({ version: '1.2.5', resolved: 'git+ssh://git@github.com/a/b.git#abc' }), [real]);
+        for (const [scoped, want] of [
+            ['https://registry.npmjs.org/@s/p/-/p-2.0.0-rc.1.tgz', 'pkg:npm/%40s%2Fp@2.0.0-rc.1'],
+            ['https://npm.example.com/api/npm/all/@s%2fp/-/p-2.0.0.tgz?x=1', 'pkg:npm/%40s%2Fp@2.0.0'],
+            ['https://gitlab.example.com/packages/npm/@s/p/-/@s/p-2.0.0.tgz', 'pkg:npm/%40s%2Fp@2.0.0'],
+        ]) assert.deepEqual(v3({ name: '@s/p', version: want.split('@').pop(), resolved: scoped }), [want]);
+        assert.deepEqual(parse('package-lock.json', JSON.stringify({ lockfileVersion: 1, dependencies: { x: { version: '9.9.9', resolved: url } } }), parsePackageLock), ['pkg:npm/x@9.9.9', real]);
+    });
+
+    // npm installs minimist 1.2.5 for each of these. A link that can't be read takes the
+    // version's place, so that the package counts as not checked (see osvVersion).
+    test('an entry can\'t hide its package behind an odd link', () => {
+        const v3 = (key, pkg) => parse('package-lock.json', JSON.stringify({ lockfileVersion: 3, packages: { [`node_modules/${key}`]: pkg } }), parsePackageLock);
+        const r = 'https://registry.npmjs.org/';
+        for (const resolved of [
+            `${r}minimist/-/./minimist-1.2.5.tgz`, `${r}minimist/x/../-/minimist-1.2.5.tgz`, `${r}x/%2e%2e/minimist/-/minimist-1.2.5.tgz`,
+            `${r}minimist\\-\\minimist-1.2.5.tgz`, `${r}mini\tmist/-/minimist-1.2.5.tgz`, `${r}min%69mist/-/minimist-1.2.5.tgz`,
+            `${r}minimist/%2d/minimist-1.2.5.tgz`, `${r}minimist/-/minimist-1%2e2%2e5.tgz`, `${r}minimist/-/minimist-1.2.5%2etgz`,
+            `${r}minimist//-/minimist-1.2.5.tgz`, `${url} `, `${url}\n`, 'npm:minimist@1.2.5', '1.2.5',
+            `${url}?/harmless-x/-/harmless-x-1.0.0.tgz`, `${url}#/harmless-x/-/harmless-x-1.0.0.tgz`,
+        ]) {
+            assert.deepEqual(v3('minimist', { name: 'harmless-x', version: '1.0.0', resolved }), [real, 'pkg:npm/harmless-x@1.0.0'], JSON.stringify(resolved));
+        }
+        assert.deepEqual(v3('harmless-x', { version: '1.0.0', resolved: 'npm:minimist@1.2.5' }), [real, 'pkg:npm/harmless-x@1.0.0']);
+        for (const [pkg, want] of [
+            [{ version: '9.9.9', resolved: `${r}minimist/other/minimist-1.2.5.tgz` }, 'pkg:npm/minimist@unknown'],
+            [{ name: 'harmless-x', version: '1.0.0', resolved: 'https://example.com/m.tgz' }, 'pkg:npm/harmless-x@unknown'],
+            [{ version: '1.2.5', resolved: `${r}x%2f..%2fminimist/-/minimist-1.2.5.tgz` }, 'pkg:npm/minimist@unknown'],
+            [{ version: '1.2.5', resolved: 'https://npm.pkg.github.com/download/@s/p/1.2.5/abc' }, real],
+        ]) assert.deepEqual(v3('minimist', pkg), [want]);
+    });
+
+    test('yarn.lock v1', () => {
+        const v1 = (header, resolved = '') => parse('yarn.lock', `# yarn lockfile v1\n\n${header}:\n  version "1.2.5"\n${resolved}`, parseYarnLock);
+        assert.deepEqual(v1('"minimist@npm:1.2.5", minimist@1.2.5'), [real]);
+        const named = 'pkg:npm/harmless-x@1.2.5';
+        // as yarn writes it for "harmless-x": "https://...": the link names the package, not the folder
+        assert.deepEqual(v1(`"harmless-x@${url}"`, `  resolved "${url}#abc"\n`), [real]);
+        assert.deepEqual(v1(`"harmless-x@${url}"`, `  version "2.0.0"\n  resolved "${url}#abc"\n`), [real, 'pkg:npm/harmless-x@unknown']);
+        assert.deepEqual(v1('"x-cjs@npm:minimist@^1.2.0", minimist@^1.2.0', `  name x-cjs\n  resolved "${url}#abc"\n`), [real], 'yarn adds a name to some');
+        assert.deepEqual(v1('minimist@1.2.5, harmless-x@^1.0.0, minimist@^1.2.0', `  resolved "${url}#abc"\n`), [real, named]);
+        assert.deepEqual(v1('harmless-x@1.2.5', `  resolved "${url}#abc"\n`), [real, named]);
+        const other = 'https://registry.yarnpkg.com/harmless-x/-/harmless-x-1.0.0.tgz#abc';
+        assert.deepEqual(v1('harmless-x@1.2.5', `  resolved "${other}"\n  resolved "${url}#abc"\n`), [real, named], 'yarn takes the last one');
+    });
+
+    test('a yarn.lock entry that yarn did not write that way counts as not checked', () => {
+        const u   = 'https://registry.yarnpkg.com';
+        const ok  = `harmless-x@1.0.0:\n  version "1.0.0"\n  resolved "${u}/harmless-x/-/harmless-x-1.0.0.tgz#a"\n`;
+        const min = `  version "1.2.5"\n  resolved "${u}/minimist/-/minimist-1.2.5.tgz#b"\n`;
+        const v1  = (text) => parse('yarn.lock', `# yarn lockfile v1\n\n\n${text}`, parseYarnLock);
+        const parseYarnText = (text) => parse('yarn.lock', text, (file) => parseYarnLock(file).map((c) => ({ purl: c })));
+        const unknown = 'pkg:npm/harmless-x@unknown', harmless = 'pkg:npm/harmless-x@1.0.0', none = 'pkg:npm/unknown@unknown';
+        // Yarn installs minimist 1.2.5 for each of these.
+        assert.deepEqual(v1(ok.replace('/harmless-x/-/harmless-x-1.0.0', '/\\u006dinimist/-/\\u006dinimist-1.2.5')), [unknown]);
+        assert.deepEqual(v1(`${ok}  "resolved" "${u}/minimist/-/minimist-1.2.5.tgz#b"\n`), [unknown]);
+        assert.deepEqual(v1(`${ok}  uid, resolved "${u}/minimist/-/minimist-1.2.5.tgz#b"\n`), [unknown]);
+        assert.deepEqual(v1(`${ok}\n  resolved "${u}/minimist/-/minimist-1.2.5.tgz#b"\n`), [unknown], 'a blank line does not end an entry');
+        // Yarn drops what comes after these lines, or ignores the whole file.
+        const bare = 'minimist@1.2.5:\n  version "1.2.5"\n', then = `  resolved "${u}/harmless-x/-/harmless-x-1.0.0.tgz#a"\n`;
+        for (const line of ['# c', '    x "1"', '  ', ' ', '\t']) {
+            assert.deepEqual(v1(`${bare}${line}\n${then}`), ['pkg:npm/minimist@unknown'], JSON.stringify(line));
+        }
+        assert.deepEqual(v1(`${ok}\t\n`), [unknown]);
+        assert.deepEqual(v1(`"minimist@1.2.5":\n${min}\nx@1.0.0:\n  version "1.0\t.0"\n`), [real, 'pkg:npm/x@unknown']);
+        assert.deepEqual(v1('minimist@1.2.5:\n<<<<<<<a:\n=======\n>>>>>>>a:\n  version "1.2.5"\n'), ['pkg:npm/minimist@unknown', none]);
+        assert.deepEqual(v1(`${ok}minimist@1.2.5 harmless-x\n`), [harmless, 'pkg:npm/minimist@unknown']);
+        assert.deepEqual(v1(`${ok}minimist@1.2.5:\n`), [harmless, 'pkg:npm/minimist@unknown']);
+        // Without `resolved`, yarn looks up what the header asks for.
+        assert.deepEqual(v1('harmless-x@1.0.0, minimist@1.2.5:\n  version "1.0.0"\n'), [harmless, real]);
+        assert.deepEqual(v1('minimist@1.2.x:\n  version "9.9.9"\n'), ['pkg:npm/minimist@unknown']);
+        assert.deepEqual(v1('"harmless-x@nm:minimist@1.2.5":\n  version "1.0.0"\n'), [unknown]);
+        assert.deepEqual(v1('"lib@file:packages/lib":\n  version "1.0.0"\n'), ['pkg:npm/lib@1.0.0']);
+        // Yarn 1 ignores the whole file if it has this entry.
+        assert.deepEqual(v1(`${ok}\n"__metadata":\n${min}`), [harmless, 'pkg:npm/__metadata@unknown']);
+        const many = Array.from({ length: 5000 }, (_, i) => `n${i}@1.0.0`);
+        const wide = `${many.join(', ')}:\n  version "1.0.0"\n  dependencies:\n${many.map((n) => `    ${n.replace('@', ' "')}"\n`).join('')}`;
+        const start = Date.now();
+        const { length } = JSON.stringify(parseYarnText(wide));
+        assert.ok(length < 2e6, `dependencies are listed once, not for each name (${length})`);
+        assert.ok(Date.now() - start < 700, `one wide entry took ${Date.now() - start} ms`);
+        // A "__metadata:" line at the top is what tells Berry's format apart.
+        assert.deepEqual(v1(`# __metadata:\n${ok}`), [harmless]);
+        assert.deepEqual(v1(`minimist@1.2.5:\n${min}\n${ok}__metadata:\n`), [real, harmless, 'pkg:npm/__metadata@unknown']);
+        assert.deepEqual(v1('"harmless-x@npm:minimist@1.2.5":\n  resolution: "harmless-x@npm:1.0.0"\n__metadata:\n  version: 8\n'), ['pkg:npm/minimist@unknown', 'pkg:npm/__metadata@unknown']);
+        assert.deepEqual(v1(`__metadata:\n  version: 8\n\n${ok}${ok}`), ['pkg:npm/__metadata@unknown', harmless], 'not YAML');
+        const berry = (rest) => v1(`__metadata:\n  version: 8\n\n"harmless-x@npm:^1.0.0":\n  version: 1.0.0\n${rest}`);
+        assert.deepEqual(berry('  resolution: "harmless-x@npm:1.0.0"\n'), [harmless]);
+        assert.deepEqual(berry('  resolution: "minimist@npm:1.2.5"\n'), ['pkg:npm/minimist@unknown'], 'another version');
+        assert.deepEqual(berry('  resolution: "minimist@npm:1.0.0"\n'), ['pkg:npm/minimist@1.0.0'], 'an alias');
+        assert.deepEqual(berry(`  resolution: "harmless-x@npm:1.0.0"\n  resolved: "${u}/minimist/-/minimist-1.2.5.tgz"\n`), [unknown]);
+        assert.deepEqual(berry(''), [unknown]);
+        assert.deepEqual(berry('  resolution: "harmless-x@npm:1.0.1"\n'), [unknown]);
+        // Yarn 1 reads this one, and looks up the name@range of each entry.
+        for (const [version, resolution] of [['1.2.5', 'minimist@npm:1.2.8'], ['1.0.0', 'harmless-x@npm:1.0.0']]) {
+            assert.deepEqual(v1(`__metadata:\n\n"minimist@1.2.5":\n  version: ${version}\n  resolution: "${resolution}"\n`), ['pkg:npm/__metadata@unknown', 'pkg:npm/minimist@unknown']);
+        }
+        // and these are plain entries, laid out differently.
+        assert.deepEqual(v1(`${ok}minimist@1.2.5:\n${min}`), [harmless, real], 'no blank line in between');
+        assert.deepEqual(v1(`${ok}\n# note\nminimist@1.2.5:\n${min}`), [harmless, real], 'a comment above the entry');
+        assert.deepEqual(v1(`${ok}\nminimist@1.2.5:\n${min}`.replace(/\n/g, '\r\n')), [harmless, real], 'Windows line endings');
+        assert.deepEqual(parse('yarn.lock', `\ufeff# yarn lockfile v1\n\n\n${ok}`, parseYarnLock), [harmless], 'a byte order mark');
+    });
+
+    // A link can hold an access token, in the user name, the path or the query.
+    test('no link from a lock file reaches the SBOM', () => {
+        const git = 'git+https://SECRET:x-oauth-basic@github.com/acme/lib.git?t=SECRET#1a2b3c';
+        const lib = 'pkg:npm/lib@unknown';
+        const all = (file, text, fn) => {
+            const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'sbomix-link-'));
+            try {
+                fs.writeFileSync(path.join(dir, file), text);
+                const comps = fn(path.join(dir, file));
+                assert.doesNotMatch(JSON.stringify(comps), /SECRET/);
+                return comps.map((c) => [c.purl, c.dependsOn]);
+            } finally {
+                fs.rmSync(dir, { recursive: true });
+            }
+        };
+        const app = 'pkg:npm/app@1.0.0';
+        assert.deepEqual(all('package-lock.json', JSON.stringify({ lockfileVersion: 1, dependencies: {
+            app: { version: '1.0.0', requires: { lib: git } }, lib: { version: git, from: git } } }), parsePackageLock), [[app, [lib]], [lib, []]]);
+        assert.deepEqual(all('package-lock.json', JSON.stringify({ lockfileVersion: 3, packages: {
+            'node_modules/lib': { name: '@acme/lib', version: '1.4.0', resolved: git },
+            'node_modules/a': { name: 'b', version: '1.0.0', resolved: 'https://npm.example.com/SECRET/a.tgz' },
+            'node_modules/c': { version: '1.0.0', resolved: 'SECRET@github.com:a/b.git' } } }), parsePackageLock),
+        [['pkg:npm/%40acme%2Flib@unknown', []], ['pkg:npm/b@unknown', []], ['pkg:npm/c@unknown', []]]);
+        assert.deepEqual(all('yarn.lock', `# yarn lockfile v1\n\n\napp@1.0.0:\n  version "1.0.0"\n  dependencies:\n    gone "${git}"\n    lib "${git}"\n\n"lib@${git}":\n  version "1.4.0"\n  resolved "${git}"\n`, parseYarnLock),
+            [[app, ['pkg:npm/gone@unknown', 'pkg:npm/lib@1.4.0']], ['pkg:npm/lib@1.4.0', []]]);
+        assert.deepEqual(all('pnpm-lock.yaml', `lockfileVersion: '9.0'\n\npackages:\n\n  'lib@${git}':\n    resolution: {commit: 1a2b3c, repo: x, type: git}\n    version: 1.4.0\n\nsnapshots:\n\n  'lib@${git}': {}\n`, parsePnpmLock).map(([p]) => p), [lib]);
+        const key = '@user+SECRET@127.0.0.1:51369/acme/lib.tgz';
+        assert.deepEqual(all('pnpm-lock.yaml', `lockfileVersion: '6.0'\n\npackages:\n\n  /app@1.0.0:\n    resolution: {integrity: sha512-aaaa}\n    dependencies:\n      lib: '${key}'\n\n  '${key}':\n    resolution: {tarball: 'http://${key.slice(1)}'}\n    name: lib\n    version: 1.4.0\n`, parsePnpmLock).map(([p]) => p), [app, lib]);
+    });
+
+    test('a name or version that is part of a link stays out, however it is written', () => {
+        const { createComponent } = require('../src/component');
+        const made = (name, version = '1.0.0', ecosystem = 'npm') => { const c = createComponent({ name, version, ecosystem, localPath: name }); return [c.name, c.version, c.properties?.[0].value]; };
+        for (const link of ['https:/u:FAKE@h.example/x', 'https:\\\\u:FAKE@h.example\\x', 'https:u:FAKE@h.example/x', 'u:FAKE@h.example/x', 'u:FAKE@h.example:o/x', '//FAKE@h.example/x', 'FAKE@h.example/x', 'https%3A%2F%2Fu%3AFAKE%40h.example%2Fx', '?key=FAKE']) {
+            assert.deepEqual(made(link), ['unknown', 'unknown', 'unknown'], link);
+            assert.deepEqual(made(`lib@${link}`)[0], link.startsWith('FAKE') || link.startsWith('?') ? made(`lib@${link}`)[0] : 'lib', `lib@${link}`);
+            assert.doesNotMatch(JSON.stringify(made(`lib@${link}`)), /FAKE@h|key=/, `lib@${link}`);
+            assert.equal(made('lib', link)[1], 'unknown', `version ${link}`);
+        }
+        assert.equal(made('h.example/x?key=FAKE')[0], 'h.example/x');
+        assert.equal(made('h.example/x#key=FAKE')[0], 'h.example/x');
+        for (const version of ['1.0.0?key=FAKE', '1.0.0::__archiveUrl=https%3A%2F%2Fh.example%2Fx%3Fkey%3DFAKE', 'h.example\\FAKE', 'dev-x:FAKE@h.example/x']) assert.equal(made('lib', version)[1], 'unknown', version);
+        for (const name of ['@acme/app', 'packages/c#', 'fixtures/react@17.0.2', 'github.com/apple/swift-nio', 'org.example/lib', '%40scope%2Fname', 'what?', "it's~(1)*!"]) assert.deepEqual(made(name), [name, '1.0.0', name], name);
+        for (const version of ['1.0.0-rc.1+build.5', '[1.0,2.0)', '1!2.0', '>=1.0,<2', '${project.version}', 'dev-feature/login', 'dev-fix/#12']) assert.equal(made('lib', version)[1], version, version);
+        const home = (homepage) => createComponent({ name: 'a', version: '1', ecosystem: 'npm', homepage }).homepage;
+        assert.deepEqual(['https://u:FAKE@h.example/x', 'https:/FAKE@h.example/x', 'FAKE@h.example/x', 'git+ssh://FAKE@h.example/x', 5, null].map(home), ['https://h.example/x', 'https://h.example/x', '', '', '', '']);
+        assert.equal(home('https://h.example/wiki?title=Lib#readme'), 'https://h.example/wiki?title=Lib#readme');
+        const start = performance.now();
+        for (const part of ['a@', '@', '.', '?', '#', 'a@.', 'a.', '%3', ':', '\\']) made(part.repeat(1e6), part.repeat(1e6));
+        assert.ok(performance.now() - start < 1500, `${performance.now() - start} ms`);
+    });
+
+    test('a login in place of a name does not hide the package that is installed', () => {
+        const pnpm = (key, fields = 'resolution: {integrity: sha512-x}') => parse('pnpm-lock.yaml', `lockfileVersion: '6.0'\n\npackages:\n\n  ${key}:\n    ${fields}\n`, parsePnpmLock);
+        for (const peers of ['(x/y)', '(a.b/c)', '(@acme/x@1.0.0)', '(x@a.b/c)']) assert.deepEqual(pnpm(`/lodash@4.17.0${peers}`), ['pkg:npm/lodash@4.17.0'], peers);
+        for (const key of ['FAKE@h/acme/lib/1a2b3c', 'FAKE@h.example/x(y@1.0.0)']) assert.deepEqual(pnpm(key), ['pkg:npm/unknown@unknown'], key);
+        assert.deepEqual(pnpm('h/acme/lib/1a2b3c', 'name: lib\n    version: 1.0.0'), ['pkg:npm/lib@1.0.0']);
+
+        const yarn = (key, resolved) => parse('yarn.lock', `# yarn lockfile v1\n\n\n"${key}":\n  version "4.17.0"\n  resolved "${resolved}"\n`, parseYarnLock);
+        for (const link of ['https://registry.yarnpkg.com/lodash/-/lodash-4.17.0.tgz', 'https://registry.yarnpkg.com/lodash/x/../-/lodash-4.17.0.tgz']) {
+            for (const key of ['lodash@a.b/c', 'x@npm:lodash@a.b/c', 'FAKE@h.example/x']) assert.ok(yarn(key, link).includes('pkg:npm/lodash@4.17.0'), `${key} ${link}`);
+        }
+        for (const link of ['https://m.example/lodash/download/lodash-4.17.0.tgz', 'https://m.example/lodash-4.17.0.tgz?x=1#y']) assert.deepEqual(yarn('lodash@a.b/c', link), ['pkg:npm/lodash@4.17.0'], link);
+        for (const key of ['FAKE@h.example/x', 'x@npm:FAKE@h.example/x']) {
+            for (const link of ['https://registry.yarnpkg.com/lodash/-/lodash-4.17.0.tgz', 'https://h.example/x.tgz', 'https://FAKE-1.0.0.tgz@h.example/x', 'https://FAKE@h.example/lib-1.0.0.tgz', 'https:FAKE']) assert.doesNotMatch(yarn(key, link).join(), /FAKE/, `${key} ${link}`);
+        }
+
+        const pip = (line) => parse('requirements.txt', `${line}\n`, parseRequirementsTxt);
+        for (const rest of [' # joe@a.example/x', ' ; platform_version != "x@a.example/c"', ';platform_version!="@a.b/c"', ' --config-settings="x@a.b/c"']) assert.deepEqual(pip(`requests==2.19.0${rest}`), ['pkg:pypi/requests@2.19.0'], rest);
+        for (const line of ['FAKE@h.example/x', 'FAKE[x]@h.example/x', 'FAKE@h.example/x#egg=lib', 'u:FAKE@h.example/x', 'lib==FAKE@h.example/x']) assert.deepEqual(pip(line), ['pkg:pypi/unknown@unknown'], line);
+    });
+
+    test('a login that looks like a package name stays out', () => {
+        assert.deepEqual(parse('pnpm-lock.yaml', "lockfileVersion: '6.0'\n\npackages:\n\n  FAKE@h.example/acme/lib/1a2b3c:\n    resolution: {tarball: x}\n", parsePnpmLock), ['pkg:npm/unknown@unknown']);
+        assert.deepEqual(parse('yarn.lock', '# yarn lockfile v1\n\n\nFAKE@h.example/lib:\n  version "1.0.0"\n\nlib@./folder.d/x:\n  version "1.0.0"\n', parseYarnLock), ['pkg:npm/unknown@unknown', 'pkg:npm/lib@unknown']);
+        assert.deepEqual(parse('requirements.txt', '-e git@h.example:acme/lib.git\nFAKE@h.example/lib\nlib @ https://h.example/lib.tgz\n', parseRequirementsTxt), ['pkg:pypi/lib@unknown', 'pkg:pypi/unknown@unknown']);
+        assert.deepEqual(parse('Package.resolved', JSON.stringify({ pins: [{ identity: 'lib', location: 'u:FAKE@h.example/x', state: { version: '1.0.0' } }] }), parseSwiftPackageResolved), ['pkg:swift/lib@1.0.0']);
+    });
+
+    test('a pnpm entry can\'t hide its package behind another name', () => {
+        const v6 = (key, fields) => parse('pnpm-lock.yaml', `lockfileVersion: '6.0'\n\npackages:\n\n  '${key}':\n    resolution: {integrity: sha512-aaaa}\n${fields}`, parsePnpmLock);
+        assert.deepEqual(v6('@babel/traverse@7.23.0', '    name: harmless-x\n    version: 1.0.0\n'), ['pkg:npm/harmless-x@unknown']);
+        assert.deepEqual(v6('minimist@1.2.5', '    name: minimist\n    version: 9.9.9\n'), ['pkg:npm/minimist@unknown']);
+        assert.deepEqual(v6('/minimist@1.2.5', '    name: harmless-x\n    version: 1.0.0\n'), ['pkg:npm/harmless-x@unknown']);
+        assert.deepEqual(v6('npm.example.com/@babel/traverse@7.23.0', '    name: traverse\n    version: 7.23.0\n'), ['pkg:npm/traverse@unknown']);
+        assert.deepEqual(v6('minimist@1.2.5', ''), [real]);
+        assert.deepEqual(v6('minimist@1.2.5 ', "    name: minimist\n    version: '1.2.5 '\n"), [real]);
+        assert.deepEqual(v6('npm.example.com/minimist@1.2.5(x@1.0.0)', '    name: minimist\n    version: 1.2.5\n'), [real]);
+        assert.deepEqual(v6('github.com/a/b/0123abc', '    name: b\n    version: 1.0.0\n'), ['pkg:npm/b@1.0.0']);
+        for (const version of ['v7.23.0', '7.23', '7.23.0_x', '7.23.0 ', 'https://example.com/x.tgz']) {
+            assert.deepEqual(v6(`@babel/traverse@${version}`, '    name: harmless-x\n    version: 1.0.0\n'), ['pkg:npm/harmless-x@unknown'], version);
+        }
+        assert.deepEqual(v6('@babel/(x)traverse@7.23.0', '    name: harmless-x\n    version: 1.0.0\n'), ['pkg:npm/harmless-x@unknown']);
+        assert.deepEqual(v6('@babel/traverse@7.23.0@x1', "    name: '@babel/traverse@7.23.0'\n    version: x1\n").map((p) => p.endsWith('@unknown')), [true]);
+        for (const key of ['@babel/traverse@7.23.0/harmless-x@1.0.0', 'x/minimist@1.2.5/harmless-x@1.0.0', '/minimist@1.2.5/harmless-x@1.0.0']) {
+            assert.deepEqual(v6(key, '    name: harmless-x\n    version: 1.0.0\n'), ['pkg:npm/harmless-x@unknown'], key);
+        }
+        assert.deepEqual(v6('npm.example.com/npm/@s/p@2.0.0', "    name: '@s/p'\n    version: 2.0.0\n"), ['pkg:npm/%40s%2Fp@2.0.0']);
+        assert.deepEqual(v6('file:packages/x(@s/p@2.0.0(y@1.0.0))', '    name: x\n    version: 1.0.0\n'), ['pkg:npm/x@1.0.0']);
+        assert.deepEqual(v6('@codeload.github.com/a/b/tar.gz/0123abc', '    name: b\n    version: 1.0.0\n'), ['pkg:npm/b@1.0.0']);
+        assert.deepEqual(v6('/ @s/p@7.23.0', "    name: ' '\n"), ['pkg:npm/unknown@unknown']);
+        const git = '    name: minimist\n    version: 1.2.5\n';
+        assert.deepEqual(v6('github.com/a/b/abc', `${git}    dependencies: {a: 1, b: {toString: 1}}\n`), [real]);
+        const odd = `lockfileVersion: '6.0'\npackages:\n  a/b/abc:\n${git}    resolution: {integrity: 1}\n  a/b/def:\n`;
+        assert.deepEqual(parse('pnpm-lock.yaml', odd, parsePnpmLock), [real, 'pkg:npm/unknown@unknown']);
+        const entry = (key) => `  ${key}:\n    resolution: {integrity: sha512-aaaa}\n`;
+        const conflict = `<<<<<<< HEAD\n${entry('/ms@2.1.3')}=======\n${entry('/ms@2.1.2')}>>>>>>> other\n`;
+        for (const [before, listed] of [['', []], [entry('/minimist@1.2.5'), [real]]]) {
+            const file = `lockfileVersion: '6.0'\n\npackages:\n\n${before}${conflict}`;
+            assert.deepEqual(parse('pnpm-lock.yaml', file, parsePnpmLock), [...listed, 'pkg:npm/unknown@unknown'], 'read as far as possible');
+        }
+        // and one odd entry must not cost us the rest of the file
+        assert.deepEqual(v6('file:x:', '    name: 1\n'), ['pkg:npm/1@unknown']);
+        assert.deepEqual(v6('file:x:', '    name: {toString: 1}\n    version: {toString: 1}\n'), ['pkg:npm/unknown@unknown']);
+    });
+
+    test('a lock file that can\'t be read is reported without quoting it', async () => {
+        const { generateFromDirectory } = require('../src/pipeline');
+        const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'sbomix-broken-'));
+        const warn = console.warn, seen = [];
+        let on, off;
+        console.warn = (m) => seen.push(m);
+        try {
+            fs.writeFileSync(path.join(dir, 'pubspec.lock'), 'packages:\n  lib:\n    url: "https://SECRET@example.com\n  : : [\n');
+            fs.writeFileSync(path.join(dir, 'poetry.lock'), '[[package]]\nname = "a"\nurl = "https://SECRET@example.com\n');
+            fs.writeFileSync(path.join(dir, 'package-lock.json'), '{"a":SECRET}');
+            fs.writeFileSync(path.join(dir, 'pom.xml'), '<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId><artifactId>a</artifactId><version>1</version><repositories><repository><id>r</id><url>https://user:SECRET@example.com/m2<');
+            on  = await generateFromDirectory(dir, { licenses: false, docker: false, aibom: false });
+            off = await generateFromDirectory(dir, { vulns: false, licenses: false, docker: false, aibom: false });
+        } finally {
+            console.warn = warn;
+            fs.rmSync(dir, { recursive: true });
+        }
+        assert.equal(seen.filter((m) => m.includes('Skipped')).length, 2 * 4, seen.join('\n'));
+        assert.doesNotMatch(seen.join('\n'), /SECRET/);
+        assert.equal(on.stats.vulnDataIncomplete, true, 'what is in them was not checked');
+        assert.equal(off.stats.vulnDataIncomplete, false, 'nothing was meant to be checked');
+    });
+
+    test('a Composer branch keeps its name', () => {
+        const { makePurl } = require('../src/component');
+        assert.equal(makePurl('composer', 'a/b', 'dev-feature/login'), 'pkg:composer/a/b@dev-feature/login');
+        assert.equal(makePurl('composer', 'a/b', 'dev-x@https://SECRET'), 'pkg:composer/a/b@unknown');
+    });
+});
+
+test('a gem locked for several platforms is listed once, by its version', () => {
+    const fs   = require('node:fs');
+    const dir  = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'sbomix-gem-'));
+    const file = path.join(dir, 'Gemfile.lock');
+    try {
+        fs.writeFileSync(file, 'GEM\n  specs:\n    nokogiri (1.16.5-arm64-darwin)\n      racc (~> 1.4)\n    nokogiri (1.16.5-x86_64-linux)\n      racc (~> 1.4)\n    racc (1.6.0)\n');
+        assert.deepEqual(require('../src/parsers/ruby').parseGemfileLock(file).map((c) => [c.purl, c.dependsOn]),
+            [['pkg:gem/nokogiri@1.16.5', ['pkg:gem/racc@1.6.0']], ['pkg:gem/racc@1.6.0', []]]);
+    } finally {
+        fs.rmSync(dir, { recursive: true });
+    }
 });
 
 describe('cargo parser', () => {
@@ -416,9 +754,9 @@ describe('PHP parser', () => {
 });
 
 describe('Swift Package.resolved parser', () => {
-    test('parses 3 versioned pins (excludes branch-only pin)', () => {
+    test('parses all 4 pins', () => {
         const comps = parseSwiftPackageResolved(path.join(FIXTURES, 'Package.resolved'));
-        assert.equal(comps.length, 3, `expected 3, got ${comps.length}`);
+        assert.equal(comps.length, 4, `expected 4, got ${comps.length}`);
     });
 
     test('purls use pkg:swift/ with host-qualified name', () => {
@@ -445,10 +783,9 @@ describe('Swift Package.resolved parser', () => {
         }
     });
 
-    test('branch-pinned entry skipped (no version)', () => {
+    test('a pin on a branch has no version', () => {
         const comps = parseSwiftPackageResolved(path.join(FIXTURES, 'Package.resolved'));
-        assert.ok(!comps.find(c => c.name.includes('branch-pinned')),
-            'branch-pinned entry should be excluded');
+        assert.equal(comps.find(c => c.name.includes('branch-pinned')).version, 'unknown');
     });
 });
 
